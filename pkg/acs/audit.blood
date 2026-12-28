@@ -1,0 +1,226 @@
+/// Structured audit and RFC 8907 §7 accounting sinks (`namespace acs`):
+/// - Pure RFC 3339 UTC timestamp formatting
+/// - Structured JSONL encoding (`std.json.Writer`) with append-only file output
+/// - RFC 5424 Syslog delivery over UDP or RFC 6587 TCP (`net.syslog`)
+/// - Mockable `AuditSink` service (`AuditSink.Live`, `AuditSink.Null`)
+namespace acs
+
+priv fn push_2digits(mut out: str, n: i64) {
+    let v: u8 = (if n < 0i64 { 0i64 } else if n > 99i64 { 99i64 } else { n }).to_u8()
+    out.push_byte((0x30u8 + (v / 10u8)) & 0x7fu8)
+    out.push_byte((0x30u8 + (v % 10u8)) & 0x7fu8)
+}
+
+priv fn push_4digits(mut out: str, n: i64) {
+    let v: i64 = if n < 0i64 { 0i64 } else if n > 9999i64 { 9999i64 } else { n }
+    out.push_byte((0x30u8 + ((v / 1000i64) % 10i64).to_u8()) & 0x7fu8)
+    out.push_byte((0x30u8 + ((v / 100i64) % 10i64).to_u8()) & 0x7fu8)
+    out.push_byte((0x30u8 + ((v / 10i64) % 10i64).to_u8()) & 0x7fu8)
+    out.push_byte((0x30u8 + (v % 10i64).to_u8()) & 0x7fu8)
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as canonical RFC 3339 UTC
+/// (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's civil-from-days algorithm.
+pub fn format_unix_rfc3339(ts_unix: i64) -> str {
+    let days: i64 = if ts_unix >= 0i64 {
+        ts_unix / 86_400i64
+    } else {
+        (ts_unix - 86_399i64) / 86_400i64
+    }
+    let rem: i64 = ts_unix - days * 86_400i64
+    let hour: i64 = rem / 3600i64
+    let minute: i64 = (rem % 3600i64) / 60i64
+    let second: i64 = rem % 60i64
+
+    let z: i64 = days + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year: i64 = y + (if month <= 2i64 { 1i64 } else { 0i64 })
+
+    let out: str = ""
+    push_4digits(mut out, year)
+    out.push("-")
+    push_2digits(mut out, month)
+    out.push("-")
+    push_2digits(mut out, day)
+    out.push("T")
+    push_2digits(mut out, hour)
+    out.push(":")
+    push_2digits(mut out, minute)
+    out.push(":")
+    push_2digits(mut out, second)
+    out.push("Z")
+    out
+}
+
+/// Encodes `event` as a single compact JSON line (without trailing newline).
+pub fn format_audit_jsonl(event: AuditEvent) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("ts", format_unix_rfc3339(event.timestamp_unix))
+    w.field_i64("ts_unix", event.timestamp_unix)
+    w.field_str("kind", event.kind.label())
+    w.field_str("client", event.client_name)
+    w.field_str("client_ip", event.client_ip)
+    w.field_str("user", event.user)
+    w.field_str("port", event.port)
+    w.field_str("rem_addr", event.rem_addr)
+    w.field_str("service", event.service)
+    w.field_str("action", event.action)
+    w.field_str("status", event.status)
+    if !event.detail.is_empty() {
+        w.field_str("detail", event.detail)
+    }
+    if !event.args.is_empty() {
+        w.key("args")
+        w.begin_array()
+        for i in 0..event.args.len() {
+            w.str(event.args[i])
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn push_sd_if_nonempty(mut params: Vec<net.syslog.SdParam>, name: str, val: str) {
+    if !val.is_empty() {
+        params.push(net.syslog.SdParam { name: name.clone(), value: val.clone() })
+    }
+}
+
+/// Converts `event` into an RFC 5424 `net.syslog.Message` carrying structured data element
+/// `[tacacs@32473 ...]` and a concise human-readable summary.
+pub fn build_syslog_message(acct: AccountingConfig, event: AuditEvent) -> net.syslog.Message {
+    let sev: net.syslog.Severity = if event.status == "fail" || event.status == "deny" {
+        .Notice
+    } else if event.status == "error" {
+        .Err
+    } else {
+        .Info
+    }
+    let params: Vec<net.syslog.SdParam> = []
+    push_sd_if_nonempty(mut params, "kind", event.kind.label())
+    push_sd_if_nonempty(mut params, "client", event.client_name)
+    push_sd_if_nonempty(mut params, "ip", event.client_ip)
+    push_sd_if_nonempty(mut params, "user", event.user)
+    push_sd_if_nonempty(mut params, "port", event.port)
+    push_sd_if_nonempty(mut params, "rem", event.rem_addr)
+    push_sd_if_nonempty(mut params, "svc", event.service)
+    push_sd_if_nonempty(mut params, "action", event.action)
+    push_sd_if_nonempty(mut params, "status", event.status)
+
+    let summary: str = "${event.kind.label()} status=${event.status} user=${event.user} client=${event.client_name}(${event.client_ip}) rem=${event.rem_addr}"
+    if !event.detail.is_empty() {
+        summary.push(" detail=")
+        summary.push(event.detail)
+    }
+    if !event.args.is_empty() {
+        summary.push(" args=[")
+        for i in 0..event.args.len() {
+            if i > 0u64 { summary.push(", ") }
+            summary.push(event.args[i])
+        }
+        summary.push("]")
+    }
+
+    net.syslog.Message {
+        facility: acct.syslog_facility,
+        severity: sev,
+        version: 1u8,
+        timestamp: .Some(format_unix_rfc3339(event.timestamp_unix)),
+        hostname: .Some(acct.hostname.clone()),
+        app_name: .Some(acct.app_name.clone()),
+        msg_id: .Some(event.kind.label()),
+        structured_data: [net.syslog.SdElement { id: "tacacs@32473", params }],
+        msg: summary,
+    }
+}
+
+priv fn should_log_event(acct: AccountingConfig, kind: AuditKind) -> bool {
+    match kind {
+        .Authen => acct.log_authen,
+        .Author => acct.log_author,
+        .Acct => acct.log_acct,
+        .System => true,
+    }
+}
+
+/// Service for emitting structured TACACS+ audit and RFC 8907 accounting records.
+pub shareable service AuditSink {
+    fn record(acct: AccountingConfig, event: AuditEvent)
+}
+
+/// Silent no-op [[AuditSink]] layer for unit tests.
+pub layer AuditSink.Null: AuditSink {
+    fn record(_acct: AccountingConfig, _event: AuditEvent) {}
+}
+
+priv fn append_jsonl_file(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer {
+        match try std.sys.Fs.close(move fd) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let payload: str = "${line}\n"
+    std.sys.Fs.write_all(fd, payload)?
+}
+
+priv fn send_syslog_event(acct: AccountingConfig, dst: std.sys.SocketAddr, event: AuditEvent) needs { std.sys.Net } fails { net.syslog.Error } {
+    let msg: net.syslog.Message = build_syslog_message(acct, event)
+    match acct.syslog_transport {
+        .Udp => {
+            let client: net.syslog.UdpClient = net.syslog.UdpClient.open(dst, .Rfc5424)?
+            defer client.close()
+            client.send(msg)?
+        },
+        .TcpOctet => {
+            let client: net.syslog.TcpClient = net.syslog.TcpClient.connect(dst, .OctetCounted, 3000u32)?
+            defer client.close()
+            client.send(msg)?
+        },
+        .TcpNewline => {
+            let client: net.syslog.TcpClient = net.syslog.TcpClient.connect(dst, .Newline, 3000u32)?
+            defer client.close()
+            client.send(msg)?
+        },
+    }
+}
+
+/// Live [[AuditSink]] writing JSONL lines to disk and/or RFC 5424 Syslog datagrams/TCP frames.
+pub layer AuditSink.Live: AuditSink needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    fn record(acct: AccountingConfig, event: AuditEvent) {
+        if !should_log_event(acct, event.kind) { return }
+        if acct.jsonl_path is .Some(path) {
+            let line: str = format_audit_jsonl(event)
+            match try append_jsonl_file(path, line) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    match try std.sys.Stdio.write_err_bytes("blood-acs: audit jsonl write failed: ${std.text.show(e)}\n") {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                },
+            }
+        }
+        if acct.syslog_addr is .Some(dst) {
+            match try send_syslog_event(acct, dst, event) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    match try std.sys.Stdio.write_err_bytes("blood-acs: audit syslog send failed: ${std.text.show(e)}\n") {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                },
+            }
+        }
+    }
+}

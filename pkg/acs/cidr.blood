@@ -1,0 +1,129 @@
+/// Pure IPv4/IPv6 CIDR parsing, IPv4-mapped IPv6 canonicalization, and longest-prefix
+/// NAS client matching (`namespace acs`). Zero FFI, zero host capabilities.
+namespace acs
+
+/// Converts IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into `.V4(a.b.c.d)` so dual-stack
+/// sockets match IPv4 client CIDRs seamlessly.
+pub fn canonicalize_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(v4) => .V4(v4),
+        .V6(v6) => {
+            let b: [u8; 16] = v6.octets()
+            let mapped: bool = b[0] == 0u8 && b[1] == 0u8 && b[2] == 0u8 && b[3] == 0u8
+                && b[4] == 0u8 && b[5] == 0u8 && b[6] == 0u8 && b[7] == 0u8
+                && b[8] == 0u8 && b[9] == 0u8 && b[10] == 0xffu8 && b[11] == 0xffu8
+            if mapped {
+                .V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]))
+            } else {
+                .V6(v6)
+            }
+        },
+    }
+}
+
+priv fn parse_u8_dec(s: [u8]) -> Option<u8> {
+    if s.is_empty() || s.len() > 3u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let c: u8 = s[i]
+        if c < 0x30u8 || c > 0x39u8 { return .None }
+        acc = acc * 10u32 + (c - 0x30u8).to_u32()
+    }
+    if acc > 255u32 { return .None }
+    .Some(acc.to_u8())
+}
+
+/// Parses an IPv4 or IPv6 CIDR literal (`10.0.0.0/8`, `192.0.2.1`, `2001:db8::/32`, `::1`).
+/// Bare IP addresses without `/prefix` default to `/32` (IPv4) or `/128` (IPv6).
+pub fn parse_cidr(raw: str) -> Cidr fails { Error } {
+    let bytes: [u8] = raw
+    if bytes.is_empty() { fail .BadCidr { value: raw.clone() } }
+    let slash: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == 0x2fu8 {
+            if slash is .Some(_) { fail .BadCidr { value: raw.clone() } }
+            slash = .Some(i)
+        }
+    }
+    let (ip_slice, pfx_opt): ([u8], Option<[u8]>) = match slash {
+        .Some(pos) => (bytes[0..pos], .Some(bytes[(pos + 1u64)..bytes.len()])),
+        .None => (bytes, .None),
+    }
+    let parsed_ip: std.sys.IpAddr = std.sys.IpAddr.parse_bytes(ip_slice) catch {
+        std.Malformed { .. } => fail .BadCidr { value: raw.clone() }
+    }
+    let ip: std.sys.IpAddr = canonicalize_ip(parsed_ip)
+    let max_bits: u8 = match ip {
+        .V4(_) => 32u8,
+        .V6(_) => 128u8,
+    }
+    let prefix_len: u8 = match pfx_opt {
+        .None => max_bits,
+        .Some(ps) => match parse_u8_dec(ps) {
+            .Some(n) => {
+                if n > max_bits { fail .BadCidr { value: raw.clone() } }
+                n
+            },
+            .None => fail .BadCidr { value: raw.clone() },
+        },
+    }
+    Cidr { ip, prefix_len }
+}
+
+priv fn octets_prefix_match(a: [u8], b: [u8], prefix_len: u8) -> bool {
+    let full_bytes: u64 = (prefix_len / 8u8).to_u64()
+    let rem_bits: u8 = prefix_len % 8u8
+    for i in 0..full_bytes {
+        if a[i] != b[i] { return false }
+    }
+    if rem_bits > 0u8 {
+        let shift: u8 = 8u8 - rem_bits
+        let mask: u8 = (0xffu8 >> shift) << shift
+        if (a[full_bytes] & mask) != (b[full_bytes] & mask) { return false }
+    }
+    true
+}
+
+/// Returns `true` when `ip` falls inside `c` (after IPv4-mapped IPv6 canonicalization).
+pub fn Cidr.contains(c: Cidr, ip: std.sys.IpAddr) -> bool {
+    let target: std.sys.IpAddr = canonicalize_ip(ip)
+    match (c.ip, target) {
+        (.V4(net), .V4(addr)) => octets_prefix_match(net.octets(), addr.octets(), c.prefix_len),
+        (.V6(net), .V6(addr)) => octets_prefix_match(net.octets(), addr.octets(), c.prefix_len),
+        _ => false,
+    }
+}
+
+/// Finds the best-matching [[NasClient]] index for `peer_ip` using longest-prefix specificity
+/// (ties broken by first configured client).
+pub fn match_client_for_ip(clients: [NasClient], peer_ip: std.sys.IpAddr) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len: i32 = -1
+    for i in 0..clients.len() {
+        let cidrs: Vec<Cidr> = clients[i].cidrs
+        for j in 0..cidrs.len() {
+            if cidrs[j].contains(peer_ip) {
+                let plen: i32 = cidrs[j].prefix_len.to_i32()
+                if plen > best_len {
+                    best_len = plen
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    best_idx
+}
+
+/// Returns `true` when `cidrs` is empty (no restriction) or `ip_str` parses as an IP inside
+/// at least one entry in `cidrs`.
+pub fn ip_allowed_by_cidrs(cidrs: [Cidr], ip_str: str) -> bool {
+    if cidrs.is_empty() { return true }
+    let parsed: std.sys.IpAddr = match try std.sys.IpAddr.parse_bytes(ip_str) {
+        .Ok(ip) => ip,
+        .Err(_) => return false,
+    }
+    for i in 0..cidrs.len() {
+        if cidrs[i].contains(parsed) { return true }
+    }
+    false
+}

@@ -1,0 +1,688 @@
+/// Multi-listener TCP (RFC 8907) and TLS 1.3 (RFC 9887) TACACS+ server runtime with
+/// `SIGHUP` live config reload and `SIGINT`/`SIGTERM` graceful shutdown (`namespace acs`).
+///
+/// Zero C FFI files, zero `std.Unsafe`.
+namespace acs
+
+/// Mockable service for obtaining the peer IP address of an accepted TCP socket.
+pub shareable service PeerLookup {
+    fn peer_ip(fd: std.os.Fd) -> Option<std.sys.IpAddr>
+}
+
+/// Live peer IP lookup supporting both IPv4 and IPv6 sockets via `std.os.Libc.getpeername`
+/// and `std.os.sockaddr_decode`.
+pub layer PeerLookup.Live: PeerLookup needs { std.os.Libc } {
+    fn peer_ip(fd: std.os.Fd) -> Option<std.sys.IpAddr> {
+        if std.os.target() is .Windows {
+            return match try std.os.peer_addr(fd) {
+                .Ok(bits) => .Some(.V4(std.sys.Ipv4Addr.from_octets([
+                    ((bits >> 24u32) & 0xffu32).to_u8(),
+                    ((bits >> 16u32) & 0xffu32).to_u8(),
+                    ((bits >> 8u32) & 0xffu32).to_u8(),
+                    (bits & 0xffu32).to_u8(),
+                ]))),
+                .Err(_) => .None,
+            }
+        }
+        let raw: i32 = fd.borrow().raw_fd()
+        let sin: std.os.SockAddrIn = std.os.SockAddrIn {
+            len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120],
+        }
+        let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
+        match try std.os.Libc.getpeername(raw, mut sin, mut slen) {
+            .Ok(_) => match try std.os.sockaddr_decode(sin, slen.len) {
+                .Ok(sa) => .Some(canonicalize_ip(sa.ip())),
+                .Err(_) => .None,
+            },
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Fallback peer lookup returning `127.0.0.1` for deterministic loopback tests when `Libc` is unused.
+pub layer PeerLookup.Loopback: PeerLookup {
+    fn peer_ip(_fd: std.os.Fd) -> Option<std.sys.IpAddr> {
+        .Some(.V4(std.sys.Ipv4Addr.LOCALHOST))
+    }
+}
+
+/// Mutable runtime state protected by `std.sync.Mutex` for lock-safe `SIGHUP` config reloads
+/// and shared LDAP TTL group caching across concurrent client connections.
+pub struct RuntimeState {
+    pub config: Config,
+    pub cache: GroupCache,
+    pub reload_count: u64,
+}
+
+/// Shared handle held by accept loops and per-connection worker tasks.
+pub struct Runtime {
+    pub state: std.sync.Mutex<RuntimeState>,
+    pub stop: std.sync.Atomic<bool>,
+    pub active_conns: std.sync.Atomic<u64>,
+}
+
+pub fn Runtime.new(config: Config) -> Runtime {
+    Runtime {
+        state: std.sync.Mutex.new(RuntimeState {
+            config: config.clone(),
+            cache: GroupCache.new(),
+            reload_count: 0u64,
+        }),
+        stop: std.sync.Atomic.new<bool>(false),
+        active_conns: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Consumes and releases `rt` cleanly once all worker tasks have joined.
+pub fn Runtime.close(move rt: Runtime) {
+    let Runtime { state, stop, active_conns } = move rt
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    let _ = std.sync.Atomic.into_inner(move active_conns)
+}
+
+pub fn Runtime.request_stop(rt: Runtime) {
+    rt.stop.store(true, .Release)
+}
+
+pub fn Runtime.should_stop(rt: Runtime) -> bool {
+    rt.stop.load(.Acquire)
+}
+
+pub fn Runtime.snapshot_config(rt: Runtime) -> Config {
+    std.sync.Mutex.with<RuntimeState, Config>(rt.state, |mut st: RuntimeState| -> Config {
+        st.config.clone()
+    })
+}
+
+/// Atomically swaps in a freshly validated [[Config]] (e.g. on `SIGHUP`) and flushes the
+/// LDAP group TTL cache.
+pub fn Runtime.reload_config(rt: Runtime, new_config: Config) -> u64 {
+    std.sync.Mutex.with<RuntimeState, u64>(rt.state, |mut st: RuntimeState| -> u64 {
+        st.config = new_config.clone()
+        st.cache.clear()
+        st.reload_count += 1u64
+        st.reload_count
+    })
+}
+
+/// Loads a `tls.TlsServer` from PEM certificate chain and PKCS#8/SEC1 private key files.
+pub fn load_tls_server_from_pem(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { Error } {
+    let cert_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(cert_path, mut cert_bytes) catch { e => fail .Io(e) }
+    let key_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(key_path, mut key_bytes) catch { e => fail .Io(e) }
+    let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(
+        cert_bytes.view_of(),
+        key_bytes.view_of(),
+        [],
+    ) catch { e => fail .Tls { detail: std.text.show(e) } }
+    std.crypto.Wipe.wipe_in_place(mut key_bytes)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }) catch { e => fail .Tls { detail: std.text.show(e) } }
+}
+
+/// Builds a `tls.TlsServer` directly from in-memory PEM bytes (useful for tests and embedded bundles).
+pub fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.TlsServer fails { Error } {
+    let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(cert_pem, key_pem, []) catch {
+        e => fail .Tls { detail: std.text.show(e) }
+    }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }) catch { e => fail .Tls { detail: std.text.show(e) } }
+}
+
+priv fn wait_fd_ns(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    wait_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
+    if reg is .Err(e) {
+        let _ = match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
+        fail .Io(e)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let wres = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
+    match wres {
+        .Ok(n) => n > 0u64,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+priv fn send_all_plain(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    let off: u64 = 0
+    while off < data.len() {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { fail .Protocol(.Timeout) }
+        match try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"") {
+            .Ok(0u64) => fail .Protocol(.ConnectionClosed),
+            .Ok(n) => off += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_fd_ns(fd.borrow(), true, deadline - now)? { fail .Protocol(.Timeout) }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn send_all_tls(
+    move stream: tls.io.Stream,
+    data: [u8],
+    timeout_ms: u32,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll } {
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    let cur: tls.io.Stream = move stream
+    let off: u64 = 0
+    while off < data.len() {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return (move cur, .Some(.Protocol(.Timeout))) }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n,
+            .Blocked => {
+                match try wait_fd_ns(cur.borrow_fd(), true, deadline - now) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Protocol(.Timeout))),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.Protocol(.ConnectionClosed))),
+            .Failed { error } => return (move cur, .Some(.Tls { detail: std.text.show(error) })),
+        }
+    }
+    while cur.wants_write() {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return (move cur, .Some(.Protocol(.Timeout))) }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                match try wait_fd_ns(cur.borrow_fd(), true, deadline - now) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Protocol(.Timeout))),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Failed { error } => return (move cur, .Some(.Tls { detail: std.text.show(error) })),
+        }
+    }
+    (move cur, .None)
+}
+
+priv fn handshake_tls_server(
+    server: tls.TlsServer,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let rand_vec: Vec<u8> = match try std.sys.Random.bytes(32u64) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    if rand_vec.len() != 32u64 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = rand_vec[i] }
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+
+    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: waiting }) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline {
+                    waiting.close()
+                    return .None
+                }
+                match try wait_fd_ns(waiting.borrow_fd(), waiting.wants_write(), deadline - now) {
+                    .Ok(true) => continue(waiting),
+                    _ => {
+                        waiting.close()
+                        return .None
+                    },
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn process_chunk_with_runtime(
+    mut conn: ConnectionState,
+    chunk: [u8],
+    rt: Runtime,
+) -> ConnStep needs { std.sys.Clock, Directory, AuditSink } fails { Error } {
+    let now_unix: i64 = now_unix_secs()
+    let (config, cache_snap): (Config, GroupCache) = std.sync.Mutex.with<RuntimeState, (Config, GroupCache)>(
+        rt.state,
+        |mut st: RuntimeState| -> (Config, GroupCache) {
+            (st.config.clone(), st.cache.clone())
+        },
+    )
+    let step: ConnStep = conn.feed_and_process(chunk, config, now_unix, mut cache_snap)?
+    std.sync.Mutex.with<RuntimeState, ()>(rt.state, |mut st: RuntimeState| -> () {
+        st.cache = cache_snap.clone()
+    })
+    step
+}
+
+priv fn pause_ms_nonblocking(ms: u32) needs { std.sys.Poll } {
+    if ms == 0u32 { return }
+    match try std.sys.Poll.open() {
+        .Ok(poller) => {
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1u64)
+            let _ = match try std.sys.Poll.wait(mut poller, mut events, .Some(ms.to_u64() * 1_000_000u64)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let _ = match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Serves a single accepted plaintext RFC 8907 TCP connection until peer close, idle timeout,
+/// protocol error, or server stop.
+pub fn serve_plain_connection(
+    move fd: std.os.Fd,
+    listener: Listener,
+    rt: Runtime,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerLookup, Directory, AuditSink } {
+    defer std.sys.Net.close_quiet(move fd)
+    let peer_opt: Option<std.sys.IpAddr> = PeerLookup.peer_ip(fd)
+    let .Some(peer_ip) = peer_opt else { return }
+
+    let cfg: Config = rt.snapshot_config()
+    let .Some(cidx) = match_client_for_ip(cfg.clients.view_of(), peer_ip) else {
+        AuditSink.record(cfg.accounting, AuditEvent {
+            timestamp_unix: now_unix_secs(),
+            kind: .System,
+            client_ip: peer_ip.text(),
+            action: "connect",
+            status: "deny",
+            detail: "unconfigured NAS client IP",
+        })
+        return
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return }
+
+    let conn: ConnectionState = ConnectionState.new(peer_ip, cfg.clients[cidx], listener, cfg.limits)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let last_activity: u64 = std.perf.now_ns()
+    let idle_ns: u64 = cfg.limits.idle_timeout_ms.to_u64() * 1_000_000u64
+
+    loop {
+        if rt.should_stop() { break }
+        if std.perf.now_ns() - last_activity >= idle_ns { break }
+        let ready: bool = match try wait_fd_ns(fd.borrow(), false, 200_000_000u64) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if !ready { continue }
+
+        buf.clear()
+        match try std.sys.Net.recv_upto(fd, mut buf, 4096u64) {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                last_activity = std.perf.now_ns()
+                let step: ConnStep = match try process_chunk_with_runtime(mut conn, buf.view_of(), rt) {
+                    .Ok(s) => s,
+                    .Err(_) => break,
+                }
+                if step.auth_failed {
+                    pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
+                }
+                let write_timeout: u32 = rt.snapshot_config().limits.write_timeout_ms
+                let write_ok: bool = for i in 0..step.outbound.len() {
+                    if (try send_all_plain(fd, step.outbound[i].view_of(), write_timeout)) is .Err(_) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !write_ok || step.close_after_send { break }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Serves a single accepted RFC 9887 TACACS+ over TLS 1.3 connection until peer close,
+/// idle timeout, protocol error, or server stop.
+pub fn serve_tls_connection(
+    move fd: std.os.Fd,
+    tls_server: tls.TlsServer,
+    listener: Listener,
+    rt: Runtime,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, PeerLookup, Directory, AuditSink } {
+    let peer_opt: Option<std.sys.IpAddr> = PeerLookup.peer_ip(fd)
+    let .Some(peer_ip) = peer_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let cfg: Config = rt.snapshot_config()
+    let .Some(cidx) = match_client_for_ip(cfg.clients.view_of(), peer_ip) else {
+        AuditSink.record(cfg.accounting, AuditEvent {
+            timestamp_unix: now_unix_secs(),
+            kind: .System,
+            client_ip: peer_ip.text(),
+            action: "connect",
+            status: "deny",
+            detail: "unconfigured NAS client IP (TLS)",
+        })
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let .Some(stream) = handshake_tls_server(tls_server, move fd, cfg.limits.read_timeout_ms) else {
+        return
+    }
+
+    let cur: tls.io.Stream = move stream
+    let conn: ConnectionState = ConnectionState.new(peer_ip, cfg.clients[cidx], listener, cfg.limits)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let last_activity: u64 = std.perf.now_ns()
+    let idle_ns: u64 = cfg.limits.idle_timeout_ms.to_u64() * 1_000_000u64
+
+    loop {
+        if rt.should_stop() { break }
+        if std.perf.now_ns() - last_activity >= idle_ns { break }
+        plain.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { continue }
+                last_activity = std.perf.now_ns()
+                let step: ConnStep = match try process_chunk_with_runtime(mut conn, plain.view_of(), rt) {
+                    .Ok(s) => s,
+                    .Err(_) => break,
+                }
+                if step.auth_failed {
+                    pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
+                }
+                let write_timeout: u32 = rt.snapshot_config().limits.write_timeout_ms
+                let write_ok: bool = for i in 0..step.outbound.len() {
+                    let (next_s, err_opt): (tls.io.Stream, Option<Error>) = send_all_tls(
+                        move cur,
+                        step.outbound[i].view_of(),
+                        write_timeout,
+                    )
+                    cur = move next_s
+                    if err_opt is .Some(_) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !write_ok || step.close_after_send { break }
+            },
+            .Blocked => {
+                let _ = match try wait_fd_ns(cur.borrow_fd(), cur.wants_write(), 200_000_000u64) {
+                    .Ok(_) => (),
+                    .Err(_) => break,
+                }
+            },
+            .Ended => break,
+            .Failed { .. } => break,
+        }
+    }
+    let _ = cur.shutdown_write().close()
+}
+
+/// Runs a single plaintext or TLS listener accept loop backed by a bounded `std.sync.Channel<Fd>`
+/// worker pool on an already-bound `listener_fd` until `rt.should_stop()` becomes `true`.
+pub fn run_listener_loop(
+    listener_fd: std.os.Fd,
+    listener: Listener,
+    rt: Runtime,
+    tls_cert_pem: Vec<u8>,
+    tls_key_pem: Vec<u8>,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.tasks.Tasks, PeerLookup, Directory, AuditSink
+} fails { Error } {
+    std.sys.Net.set_nonblocking(listener_fd, true) catch { e => fail .Io(e) }
+    let max_c: u64 = rt.snapshot_config().limits.max_connections
+    let worker_count: u64 = if max_c < 16u64 { if max_c == 0u64 { 1u64 } else { max_c } } else { 16u64 }
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(worker_count * 2u64)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(worker_count)
+        for _ in 0..worker_count {
+            workers.push(fork {
+                loop {
+                    match try ch.recv() {
+                        .Ok(conn_fd) => {
+                            defer { let _ = rt.active_conns.fetch_sub(1u64, .AcqRel) }
+                            if listener.tls {
+                                match try build_tls_server_from_pem(tls_cert_pem.view_of(), tls_key_pem.view_of()) {
+                                    .Ok(ts) => {
+                                        defer ts.close()
+                                        serve_tls_connection(move conn_fd, ts, listener, rt)
+                                    },
+                                    .Err(_) => std.sys.Net.close_quiet(move conn_fd),
+                                }
+                            } else {
+                                serve_plain_connection(move conn_fd, listener, rt)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            })
+        }
+
+        loop {
+            if rt.should_stop() { break }
+            let ready: bool = match try wait_fd_ns(listener_fd.borrow(), false, 150_000_000u64) {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            if !ready { continue }
+            match try std.sys.Net.accept_nonblocking(listener_fd) {
+                .Ok(conn_fd) => {
+                    let max_conns: u64 = rt.snapshot_config().limits.max_connections
+                    let prev: u64 = rt.active_conns.fetch_add(1u64, .AcqRel)
+                    if prev >= max_conns {
+                        let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
+                        std.sys.Net.close_quiet(move conn_fd)
+                        continue
+                    }
+                    match ch.try_send(move conn_fd) {
+                        .Ok(_) => (),
+                        .Err(err) => {
+                            let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
+                            match move err {
+                                .Full { item } => std.sys.Net.close_quiet(move item),
+                                .Closed { item } => std.sys.Net.close_quiet(move item),
+                            }
+                        },
+                    }
+                },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                .Err(_) => (),
+            }
+        }
+
+        ch.close()
+        for w in move workers {
+            let _ = std.tasks.Task.join(move w)
+        }
+    }
+    std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+/// Runs the full multi-listener daemon with `SIGINT`/`SIGTERM` graceful shutdown and
+/// `SIGHUP` live configuration reload from `config_path` (when provided).
+pub fn run_daemon(
+    config: Config,
+    config_path: Option<str>,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    PeerLookup, Directory, AuditSink
+} fails { Error } {
+    validate_config(config)?
+    // Pre-read TLS PEM files for all TLS listeners so startup fails fast on missing/bad certs.
+    let cert_pems: Vec<Vec<u8>> = []
+    let key_pems: Vec<Vec<u8>> = []
+    for i in 0..config.listeners.len() {
+        let l: Listener = config.listeners[i]
+        if l.tls {
+            let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+            std.sys.Fs.read_into(l.cert_pem_path, mut cb) catch { e => fail .Io(e) }
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            std.sys.Fs.read_into(l.key_pem_path, mut kb) catch { e => fail .Io(e) }
+            // Validate PEM cert/key pair immediately.
+            let ts: tls.TlsServer = build_tls_server_from_pem(cb.view_of(), kb.view_of())?
+            ts.close()
+            cert_pems.push(cb.into_vec())
+            key_pems.push(kb.into_vec())
+        } else {
+            cert_pems.push([])
+            key_pems.push([])
+        }
+    }
+
+    // Bind every listener socket before entering the signal-watched scope.
+    let fds: Vec<std.os.Fd> = []
+    for i in 0..config.listeners.len() {
+        let l: Listener = config.listeners[i]
+        let fd_res = try std.sys.Net.listen(l.bind, std.sys.ListenOptions { reuse_addr: true })
+        match move fd_res {
+            .Ok(fd) => fds.push(move fd),
+            .Err(e) => {
+                for old in move fds { std.sys.Net.close_quiet(move old) }
+                fail .Io(e)
+            },
+        }
+    }
+
+    let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            for old in move fds { std.sys.Net.close_quiet(move old) }
+            fail .Io(e)
+        },
+    }
+    defer {
+        for old in move fds { std.sys.Net.close_quiet(move old) }
+        let _ = match try std.sys.Signals.close(move sigs) { .Ok(_) => (), .Err(_) => () }
+    }
+
+    let rt: Runtime = Runtime.new(config)
+    defer rt.close()
+    for i in 0..config.listeners.len() {
+        let l: Listener = config.listeners[i]
+        let mode: str = if l.tls { "TLS 1.3 (RFC 9887)" } else { "TCP (RFC 8907)" }
+        let _ = match try std.sys.Stdio.write_out("blood-acs ${SERVER_VERSION}: listening [${l.name}] on ${l.bind.text()} (${mode})\n") {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+
+    scope {
+        // Spawn one accept task per bound listener.
+        let n_listeners: u64 = config.listeners.len()
+        let acceptors: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(n_listeners)
+        for i in 0..n_listeners {
+            let fd_idx: u64 = i
+            acceptors.push(fork {
+                let _ = match try run_listener_loop(
+                    fds[fd_idx],
+                    config.listeners[fd_idx],
+                    rt,
+                    cert_pems[fd_idx],
+                    key_pems[fd_idx],
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            })
+        }
+
+        // Main task watches POSIX signals for graceful shutdown and SIGHUP live config reload.
+        loop {
+            match try std.sys.Signals.wait(sigs, .Some(250_000_000u64)) {
+                .Ok(.Some(.Int)) | .Ok(.Some(.Term)) => {
+                    let _ = match try std.sys.Stdio.write_out("blood-acs: received shutdown signal, draining sessions...\n") {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    rt.request_stop()
+                    break
+                },
+                .Ok(.Some(.Hup)) => {
+                    if config_path is .Some(p) {
+                        match try load_config_file(p) {
+                            .Ok(new_cfg) => {
+                                let rev: u64 = rt.reload_config(new_cfg.clone())
+                                AuditSink.record(new_cfg.accounting, AuditEvent {
+                                    timestamp_unix: now_unix_secs(),
+                                    kind: .System,
+                                    action: "reload",
+                                    status: "ok",
+                                    detail: "reloaded configuration revision ${rev}",
+                                })
+                                let _ = match try std.sys.Stdio.write_out("blood-acs: reloaded config '${p}' (revision ${rev})\n") {
+                                    .Ok(_) => (),
+                                    .Err(_) => (),
+                                }
+                            },
+                            .Err(e) => {
+                                let _ = match try std.sys.Stdio.write_err_bytes("blood-acs: reload failed (keeping active config): ${std.text.show(e)}\n") {
+                                    .Ok(_) => (),
+                                    .Err(_) => (),
+                                }
+                            },
+                        }
+                    }
+                },
+                .Ok(_) => (),
+                .Err(_) => {
+                    rt.request_stop()
+                    break
+                },
+            }
+        }
+        for acc in move acceptors {
+            let _ = std.tasks.Task.join(move acc)
+        }
+    }
+}

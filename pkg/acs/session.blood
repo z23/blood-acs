@@ -1,0 +1,707 @@
+/// Sans-I/O RFC 8907 + RFC 9887 TACACS+ connection and multiplexed session state machine
+/// (`namespace acs`).
+///
+/// Enforces:
+/// - Bounded TCP/TLS framing via `net.tacacs.TcpStream`
+/// - Strict RFC 9887 §3.3 TLS rule: `FLAG_UNENCRYPTED` MUST be set over TLS (MD5 obfuscation forbidden)
+/// - RFC 8907 §4.3 `SINGLE_CONNECT` negotiation and concurrent `session_id` multiplexing
+/// - Strict odd/even `seq_no` progression and `seq_no == 255` exhaustion guard
+/// - Full AuthN (ASCII multi-round Login, PAP, CHAP, MS-CHAPv1, MS-CHAPv2, Enable, ChangePass),
+///   AuthZ (Service + per-command regex), and Accounting (Start/Stop/Watchdog)
+namespace acs
+
+@derive(std.Eq, std.Show, Copy)
+priv enum AuthenStage {
+    WaitUser,
+    WaitPass,
+    WaitEnablePass,
+    WaitChangeOld,
+    WaitChangeNew,
+    WaitChangeConfirm,
+}
+
+priv struct AuthenSession {
+    session_id: u32,
+    expected_seq: u8,
+    stage: AuthenStage,
+    action: net.tacacs.AuthenAction,
+    service: net.tacacs.AuthenService,
+    priv_lvl: u8,
+    user: str,
+    port: str,
+    rem_addr: str,
+    old_password: str,
+    new_password: str,
+    attempts: u8,
+}
+
+/// Output produced by feeding incoming bytes into [[ConnectionState.feed_and_process]].
+pub struct ConnStep {
+    /// Encoded TACACS+ wire packets to flush back to the peer in order.
+    pub outbound: Vec<Vec<u8>> = [],
+    /// `true` when the connection must close cleanly after flushing `outbound`.
+    pub close_after_send: bool = false,
+    /// `true` when an authentication failure occurred during this step (triggers brute-force delay).
+    pub auth_failed: bool = false,
+}
+
+/// Per-connection RFC 8907 / RFC 9887 protocol state.
+pub struct ConnectionState {
+    pub peer_ip: std.sys.IpAddr,
+    pub peer_ip_text: str,
+    pub client: NasClient,
+    pub is_tls: bool,
+    pub allow_single_connect: bool,
+    pub allow_unencrypted: bool,
+    pub max_sessions: u64,
+    priv framer: net.tacacs.TcpStream,
+    priv sessions: Vec<AuthenSession>,
+    priv single_connect_negotiated: bool,
+    priv seen_first_packet: bool,
+}
+
+/// Constructs a new [[ConnectionState]] for an accepted peer connection.
+pub fn ConnectionState.new(
+    peer_ip: std.sys.IpAddr,
+    client: NasClient,
+    listener: Listener,
+    limits: Limits,
+) -> ConnectionState {
+    let allow_sc: bool = match client.single_connect {
+        .Some(v) => v && listener.single_connect,
+        .None => listener.single_connect,
+    }
+    ConnectionState {
+        peer_ip,
+        peer_ip_text: peer_ip.text(),
+        client: client.clone(),
+        is_tls: listener.tls,
+        allow_single_connect: allow_sc,
+        allow_unencrypted: listener.tls || listener.allow_unencrypted,
+        max_sessions: limits.max_sessions_per_conn,
+        framer: net.tacacs.TcpStream.with_max_buffer(limits.max_buffer_len),
+        sessions: [],
+        single_connect_negotiated: false,
+        seen_first_packet: false,
+    }
+}
+
+priv fn conn_find_session(conn: ConnectionState, session_id: u32) -> Option<u64> {
+    for i in 0..conn.sessions.len() {
+        if conn.sessions[i].session_id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn conn_remove_session(mut conn: ConnectionState, session_id: u32) -> Option<AuthenSession> {
+    if conn_find_session(conn, session_id) is .Some(idx) {
+        match try conn.sessions.remove(idx) {
+            .Ok(s) => return .Some(s),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+priv fn conn_secret_bytes(conn: ConnectionState) -> [u8] {
+    if conn.is_tls { b"" } else { conn.client.secret }
+}
+
+priv fn effective_welcome_banner(conn: ConnectionState, config: Config) -> str {
+    if !conn.client.welcome_banner.is_empty() {
+        conn.client.welcome_banner.clone()
+    } else {
+        config.welcome_banner.clone()
+    }
+}
+
+priv fn effective_reject_banner(conn: ConnectionState, config: Config, fallback: str) -> str {
+    if !fallback.is_empty() { return fallback.clone() }
+    if !conn.client.reject_banner.is_empty() {
+        conn.client.reject_banner.clone()
+    } else {
+        config.reject_banner.clone()
+    }
+}
+
+priv fn encode_reply_packet(
+    conn: ConnectionState,
+    req_hdr: net.tacacs.Header,
+    body: [u8],
+) -> Vec<u8> fails { Error } {
+    net.tacacs.encode_server_reply(
+        req_hdr,
+        body,
+        conn_secret_bytes(conn),
+        conn.allow_single_connect,
+    ) catch { e => fail .Protocol(e) }
+}
+
+priv fn authen_action_label(a: net.tacacs.AuthenAction) -> str {
+    match a {
+        .Login => "login",
+        .ChangePass => "chpass",
+        .SendAuth => "sendauth",
+        .Unknown(x) => "unknown-${x}",
+    }
+}
+
+priv fn authen_service_label(s: net.tacacs.AuthenService) -> str {
+    match s {
+        .None => "none",
+        .Login => "login",
+        .Enable => "enable",
+        .Ppp => "ppp",
+        .Pt => "pt",
+        .Rcmd => "rcmd",
+        .X25 => "x25",
+        .Nasi => "nasi",
+        .Unknown(x) => "unknown-${x}",
+    }
+}
+
+priv fn acct_flags_label(flags: u8) -> str {
+    let out: str = ""
+    if (flags & net.tacacs.ACCT_FLAG_START) != 0u8 { out.push("start") }
+    if (flags & net.tacacs.ACCT_FLAG_STOP) != 0u8 {
+        if !out.is_empty() { out.push("|") }
+        out.push("stop")
+    }
+    if (flags & net.tacacs.ACCT_FLAG_WATCHDOG) != 0u8 {
+        if !out.is_empty() { out.push("|") }
+        out.push("watchdog")
+    }
+    if out.is_empty() { "none" } else { out }
+}
+
+priv fn emit_authen_audit(
+    conn: ConnectionState,
+    config: Config,
+    now_unix: i64,
+    user: str,
+    port: str,
+    rem_addr: str,
+    service: net.tacacs.AuthenService,
+    action: net.tacacs.AuthenAction,
+    status: str,
+    detail: str,
+) needs { AuditSink } {
+    AuditSink.record(config.accounting, AuditEvent {
+        timestamp_unix: now_unix,
+        kind: .Authen,
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        user: user.clone(),
+        port: port.clone(),
+        rem_addr: rem_addr.clone(),
+        service: authen_service_label(service),
+        action: authen_action_label(action),
+        status: status.clone(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn outcome_to_authen_reply(
+    conn: ConnectionState,
+    config: Config,
+    outcome: AuthOutcome,
+    now_unix: i64,
+    user: str,
+    port: str,
+    rem_addr: str,
+    service: net.tacacs.AuthenService,
+    action: net.tacacs.AuthenAction,
+    mut step: ConnStep,
+) -> net.tacacs.AuthenReply needs { AuditSink } {
+    match outcome {
+        .Pass { identity, message } => {
+            emit_authen_audit(
+                conn, config, now_unix, user, port, rem_addr, service, action,
+                "pass", "backend=${identity.backend}",
+            )
+            net.tacacs.AuthenReply { status: .Pass, server_msg: message.clone() }
+        },
+        .Fail { reason, message } => {
+            step.auth_failed = true
+            emit_authen_audit(
+                conn, config, now_unix, user, port, rem_addr, service, action,
+                "fail", reason,
+            )
+            net.tacacs.AuthenReply {
+                status: .Fail,
+                server_msg: effective_reject_banner(conn, config, message),
+            }
+        },
+        .Error { detail } => {
+            emit_authen_audit(
+                conn, config, now_unix, user, port, rem_addr, service, action,
+                "error", detail,
+            )
+            net.tacacs.AuthenReply { status: .Error, server_msg: "Authentication backend error." }
+        },
+    }
+}
+
+priv fn handle_authen_start(
+    mut conn: ConnectionState,
+    hdr: net.tacacs.Header,
+    req: net.tacacs.AuthenStart,
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+    mut step: ConnStep,
+) -> (net.tacacs.AuthenReply, bool) needs { Directory, AuditSink } {
+    if conn_find_session(conn, hdr.session_id) is .Some(_) {
+        return (
+            net.tacacs.AuthenReply { status: .Error, server_msg: "Duplicate session ID." },
+            true,
+        )
+    }
+    let ctx: PolicyContext = PolicyContext {
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        rem_addr: req.rem_addr.clone(),
+        now_unix,
+    }
+
+    // Service == Enable (single-round if data carries password, else interactive GetPass).
+    if req.service is .Enable {
+        if !req.data.is_empty() {
+            let pw: str = match try std.text.from_utf8_slice(req.data.view_of()) {
+                .Ok(s) => s,
+                .Err(_) => return (
+                    net.tacacs.AuthenReply { status: .Error, server_msg: "Invalid UTF-8 enable password." },
+                    true,
+                ),
+            }
+            let out: AuthOutcome = authenticate_enable(config, req.user, pw, ctx, mut cache)
+            let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                conn, config, out, now_unix, req.user, req.port, req.rem_addr, req.service, req.action, mut step,
+            )
+            return (rep, true)
+        }
+        if conn.sessions.len() >= conn.max_sessions {
+            return (net.tacacs.AuthenReply { status: .Error, server_msg: "Too many active sessions." }, true)
+        }
+        let next_stage: AuthenStage = if req.user.is_empty() { .WaitUser } else { .WaitEnablePass }
+        conn.sessions.push(AuthenSession {
+            session_id: hdr.session_id,
+            expected_seq: 3u8,
+            stage: next_stage,
+            action: req.action,
+            service: req.service,
+            priv_lvl: req.priv_lvl,
+            user: req.user.clone(),
+            port: req.port.clone(),
+            rem_addr: req.rem_addr.clone(),
+            old_password: "",
+            new_password: "",
+            attempts: 0u8,
+        })
+        if next_stage is .WaitUser {
+            return (net.tacacs.AuthenReply { status: .GetUser, server_msg: "Username: " }, false)
+        }
+        return (net.tacacs.AuthenReply { status: .GetPass, no_echo: true, server_msg: "Enable password: " }, false)
+    }
+
+    // Action == ChangePass (multi-round ASCII interactive password change).
+    if req.action is .ChangePass {
+        if conn.sessions.len() >= conn.max_sessions {
+            return (net.tacacs.AuthenReply { status: .Error, server_msg: "Too many active sessions." }, true)
+        }
+        let next_stage: AuthenStage = if req.user.is_empty() { .WaitUser } else { .WaitChangeOld }
+        conn.sessions.push(AuthenSession {
+            session_id: hdr.session_id,
+            expected_seq: 3u8,
+            stage: next_stage,
+            action: req.action,
+            service: req.service,
+            priv_lvl: req.priv_lvl,
+            user: req.user.clone(),
+            port: req.port.clone(),
+            rem_addr: req.rem_addr.clone(),
+            old_password: "",
+            new_password: "",
+            attempts: 0u8,
+        })
+        if next_stage is .WaitUser {
+            return (net.tacacs.AuthenReply { status: .GetUser, server_msg: "Username: " }, false)
+        }
+        // RFC 8907 §5.4.2.7: GETDATA requests the old password; GETPASS is reserved for the new password.
+        return (net.tacacs.AuthenReply { status: .GetData, no_echo: true, server_msg: "Old password: " }, false)
+    }
+
+    // Action == Login.
+    if req.action is .Login {
+        match req.authen_type {
+            .Pap => {
+                let pw: str = match try std.text.from_utf8_slice(req.data.view_of()) {
+                    .Ok(s) => s,
+                    .Err(_) => return (
+                        net.tacacs.AuthenReply { status: .Error, server_msg: "Invalid UTF-8 PAP password." },
+                        true,
+                    ),
+                }
+                let out: AuthOutcome = authenticate_password(config, req.user, pw, ctx, mut cache)
+                let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                    conn, config, out, now_unix, req.user, req.port, req.rem_addr, req.service, req.action, mut step,
+                )
+                return (rep, true)
+            },
+            .Chap | .MsChap | .MsChapV2 => {
+                let out: AuthOutcome = authenticate_challenge_response(
+                    config, req.authen_type, req.user, req.data.view_of(), ctx, mut cache,
+                )
+                let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                    conn, config, out, now_unix, req.user, req.port, req.rem_addr, req.service, req.action, mut step,
+                )
+                return (rep, true)
+            },
+            .Ascii | .NotSet => {
+                if conn.sessions.len() >= conn.max_sessions {
+                    return (net.tacacs.AuthenReply { status: .Error, server_msg: "Too many active sessions." }, true)
+                }
+                let banner: str = effective_welcome_banner(conn, config)
+                let next_stage: AuthenStage = if req.user.is_empty() { .WaitUser } else { .WaitPass }
+                conn.sessions.push(AuthenSession {
+                    session_id: hdr.session_id,
+                    expected_seq: 3u8,
+                    stage: next_stage,
+                    action: req.action,
+                    service: req.service,
+                    priv_lvl: req.priv_lvl,
+                    user: req.user.clone(),
+                    port: req.port.clone(),
+                    rem_addr: req.rem_addr.clone(),
+                    old_password: "",
+                    new_password: "",
+                    attempts: 0u8,
+                })
+                if next_stage is .WaitUser {
+                    let prompt: str = if banner.is_empty() { "Username: " } else { "${banner}\nUsername: " }
+                    return (net.tacacs.AuthenReply { status: .GetUser, server_msg: prompt }, false)
+                }
+                let prompt: str = if banner.is_empty() { "Password: " } else { "${banner}\nPassword: " }
+                return (net.tacacs.AuthenReply { status: .GetPass, no_echo: true, server_msg: prompt }, false)
+            },
+            .Unknown(_) => {
+                return (net.tacacs.AuthenReply { status: .Error, server_msg: "Unsupported authentication type." }, true)
+            },
+        }
+    }
+
+    (net.tacacs.AuthenReply { status: .Error, server_msg: "Unsupported authentication action." }, true)
+}
+
+priv fn handle_authen_continue(
+    mut conn: ConnectionState,
+    hdr: net.tacacs.Header,
+    cont: net.tacacs.AuthenContinue,
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+    mut step: ConnStep,
+) -> (net.tacacs.AuthenReply, bool) needs { Directory, AuditSink } {
+    let .Some(sess) = conn_remove_session(mut conn, hdr.session_id) else {
+        return (net.tacacs.AuthenReply { status: .Error, server_msg: "Unknown authentication session." }, true)
+    }
+    if hdr.seq_no != sess.expected_seq {
+        return (net.tacacs.AuthenReply { status: .Error, server_msg: "Out-of-sequence authentication packet." }, true)
+    }
+    if cont.abort {
+        emit_authen_audit(
+            conn, config, now_unix, sess.user, sess.port, sess.rem_addr, sess.service, sess.action,
+            "fail", "client aborted authentication",
+        )
+        return (net.tacacs.AuthenReply { status: .Fail, server_msg: "Authentication aborted." }, true)
+    }
+    if hdr.seq_no >= 253u8 {
+        return (net.tacacs.AuthenReply { status: .Error, server_msg: "Session sequence limit exceeded." }, true)
+    }
+    let next_seq: u8 = hdr.seq_no + 2u8
+    let ctx: PolicyContext = PolicyContext {
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        rem_addr: sess.rem_addr.clone(),
+        now_unix,
+    }
+
+    match sess.stage {
+        .WaitUser => {
+            if cont.user_msg.is_empty() {
+                let attempts: u8 = sess.attempts + 1u8
+                if attempts >= config.limits.max_auth_attempts {
+                    step.auth_failed = true
+                    emit_authen_audit(
+                        conn, config, now_unix, "", sess.port, sess.rem_addr, sess.service, sess.action,
+                        "fail", "empty username limit exceeded",
+                    )
+                    return (
+                        net.tacacs.AuthenReply {
+                            status: .Fail,
+                            server_msg: effective_reject_banner(conn, config, ""),
+                        },
+                        true,
+                    )
+                }
+                conn.sessions.push(AuthenSession {
+                    session_id: sess.session_id,
+                    expected_seq: next_seq,
+                    stage: .WaitUser,
+                    action: sess.action,
+                    service: sess.service,
+                    priv_lvl: sess.priv_lvl,
+                    user: "",
+                    port: sess.port,
+                    rem_addr: sess.rem_addr,
+                    old_password: "",
+                    new_password: "",
+                    attempts,
+                })
+                return (net.tacacs.AuthenReply { status: .GetUser, server_msg: "Username: " }, false)
+            }
+            let (next_stage, next_status, prompt): (AuthenStage, net.tacacs.AuthenStatus, str) = if sess.service is .Enable {
+                (.WaitEnablePass, .GetPass, "Enable password: ")
+            } else if sess.action is .ChangePass {
+                (.WaitChangeOld, .GetData, "Old password: ")
+            } else {
+                (.WaitPass, .GetPass, "Password: ")
+            }
+            conn.sessions.push(AuthenSession {
+                session_id: sess.session_id,
+                expected_seq: next_seq,
+                stage: next_stage,
+                action: sess.action,
+                service: sess.service,
+                priv_lvl: sess.priv_lvl,
+                user: cont.user_msg.clone(),
+                port: sess.port,
+                rem_addr: sess.rem_addr,
+                old_password: "",
+                new_password: "",
+                attempts: sess.attempts,
+            })
+            (net.tacacs.AuthenReply { status: next_status, no_echo: true, server_msg: prompt }, false)
+        },
+        .WaitPass => {
+            let out: AuthOutcome = authenticate_password(config, sess.user, cont.user_msg, ctx, mut cache)
+            let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                conn, config, out, now_unix, sess.user, sess.port, sess.rem_addr, sess.service, sess.action, mut step,
+            )
+            (rep, true)
+        },
+        .WaitEnablePass => {
+            let out: AuthOutcome = authenticate_enable(config, sess.user, cont.user_msg, ctx, mut cache)
+            let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                conn, config, out, now_unix, sess.user, sess.port, sess.rem_addr, sess.service, sess.action, mut step,
+            )
+            (rep, true)
+        },
+        .WaitChangeOld => {
+            conn.sessions.push(AuthenSession {
+                session_id: sess.session_id,
+                expected_seq: next_seq,
+                stage: .WaitChangeNew,
+                action: sess.action,
+                service: sess.service,
+                priv_lvl: sess.priv_lvl,
+                user: sess.user,
+                port: sess.port,
+                rem_addr: sess.rem_addr,
+                old_password: cont.user_msg.clone(),
+                new_password: "",
+                attempts: sess.attempts,
+            })
+            (net.tacacs.AuthenReply { status: .GetPass, no_echo: true, server_msg: "New password: " }, false)
+        },
+        .WaitChangeNew => {
+            conn.sessions.push(AuthenSession {
+                session_id: sess.session_id,
+                expected_seq: next_seq,
+                stage: .WaitChangeConfirm,
+                action: sess.action,
+                service: sess.service,
+                priv_lvl: sess.priv_lvl,
+                user: sess.user,
+                port: sess.port,
+                rem_addr: sess.rem_addr,
+                old_password: sess.old_password,
+                new_password: cont.user_msg.clone(),
+                attempts: sess.attempts,
+            })
+            (net.tacacs.AuthenReply { status: .GetPass, no_echo: true, server_msg: "Confirm new password: " }, false)
+        },
+        .WaitChangeConfirm => {
+            let a: [u8] = sess.new_password
+            let b: [u8] = cont.user_msg
+            if !std.crypto.ct_eq(a, b) {
+                step.auth_failed = true
+                emit_authen_audit(
+                    conn, config, now_unix, sess.user, sess.port, sess.rem_addr, sess.service, sess.action,
+                    "fail", "new passwords do not match",
+                )
+                return (
+                    net.tacacs.AuthenReply { status: .Fail, server_msg: "Passwords do not match." },
+                    true,
+                )
+            }
+            let out: AuthOutcome = change_user_password(config, sess.user, sess.old_password, sess.new_password, mut cache)
+            let rep: net.tacacs.AuthenReply = outcome_to_authen_reply(
+                conn, config, out, now_unix, sess.user, sess.port, sess.rem_addr, sess.service, sess.action, mut step,
+            )
+            (rep, true)
+        },
+    }
+}
+
+priv fn author_status_label(s: net.tacacs.AuthorStatus) -> str {
+    match s {
+        .PassAdd => "pass_add",
+        .PassRepl => "pass_repl",
+        .Fail => "fail",
+        .Error => "error",
+        .Follow => "follow",
+        .Unknown(x) => "unknown-${x}",
+    }
+}
+
+priv fn handle_author_request(
+    conn: ConnectionState,
+    req: net.tacacs.AuthorRequest,
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+) -> net.tacacs.AuthorResponse needs { Directory, AuditSink } {
+    let ctx: PolicyContext = PolicyContext {
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        rem_addr: req.rem_addr.clone(),
+        now_unix,
+    }
+    let resp: net.tacacs.AuthorResponse = match resolve_identity(config, req.user, now_unix, mut cache) {
+        .Some(identity) => authorize_request(config, identity, ctx, req),
+        .None => net.tacacs.AuthorResponse {
+            status: .Fail,
+            server_msg: "Unknown user '${req.user}'",
+        },
+    }
+    AuditSink.record(config.accounting, AuditEvent {
+        timestamp_unix: now_unix,
+        kind: .Author,
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        user: req.user.clone(),
+        port: req.port.clone(),
+        rem_addr: req.rem_addr.clone(),
+        service: authen_service_label(req.service),
+        action: "authorize",
+        status: author_status_label(resp.status),
+        detail: resp.server_msg.clone(),
+        args: req.args.clone(),
+    })
+    resp
+}
+
+priv fn handle_acct_request(
+    conn: ConnectionState,
+    req: net.tacacs.AcctRequest,
+    config: Config,
+    now_unix: i64,
+) -> net.tacacs.AcctReply needs { AuditSink } {
+    AuditSink.record(config.accounting, AuditEvent {
+        timestamp_unix: now_unix,
+        kind: .Acct,
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        user: req.user.clone(),
+        port: req.port.clone(),
+        rem_addr: req.rem_addr.clone(),
+        service: authen_service_label(req.service),
+        action: acct_flags_label(req.flags),
+        status: "success",
+        args: req.args.clone(),
+    })
+    net.tacacs.AcctReply { status: .Success }
+}
+
+priv fn next_framed_packet(mut conn: ConnectionState) -> Option<(net.tacacs.Header, Vec<u8>)> fails { Error } {
+    if conn.is_tls {
+        // RFC 9887 §3.3: TACACS+ over TLS MUST set FLAG_UNENCRYPTED and MUST NOT use MD5 obfuscation.
+        let pkt_opt: Option<(net.tacacs.Header, Vec<u8>)> = conn.framer.next_raw_packet() catch {
+            e => fail .Protocol(e)
+        }
+        match pkt_opt {
+            .Some((hdr, body)) => {
+                if (hdr.flags & net.tacacs.FLAG_UNENCRYPTED) == 0u8 {
+                    fail .Protocol(.BadHeader)
+                }
+                .Some((hdr, move body))
+            },
+            .None => .None,
+        }
+    } else {
+        conn.framer.next_packet(conn.client.secret, conn.allow_unencrypted) catch {
+            e => fail .Protocol(e)
+        }
+    }
+}
+
+/// Feeds received wire bytes `chunk` into `conn`, runs all complete TACACS+ packets through
+/// authentication, authorization, and accounting, and returns outbound wire packets.
+pub fn ConnectionState.feed_and_process(
+    mut conn: ConnectionState,
+    chunk: [u8],
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+) -> ConnStep needs { Directory, AuditSink } fails { Error } {
+    conn.framer.push(chunk) catch { e => fail .Protocol(e) }
+    let step: ConnStep = ConnStep {}
+
+    while next_framed_packet(mut conn)? is .Some((hdr, body)) {
+        if !conn.seen_first_packet {
+            conn.seen_first_packet = true
+            conn.single_connect_negotiated = conn.allow_single_connect
+                && ((hdr.flags & net.tacacs.FLAG_SINGLE_CONNECT) != 0u8)
+        }
+
+        let cmsg: net.tacacs.ClientMessage = net.tacacs.decode_client_message(hdr, body.view_of()) catch {
+            e => fail .Protocol(e)
+        }
+        let session_finished: bool = match cmsg {
+            .AuthenStart(req) => {
+                let (rep, done): (net.tacacs.AuthenReply, bool) = handle_authen_start(
+                    mut conn, hdr, req, config, now_unix, mut cache, mut step,
+                )
+                let wire_body: Vec<u8> = net.tacacs.encode_authen_reply(rep) catch { e => fail .Protocol(e) }
+                step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
+                done
+            },
+            .AuthenContinue(cont) => {
+                let (rep, done): (net.tacacs.AuthenReply, bool) = handle_authen_continue(
+                    mut conn, hdr, cont, config, now_unix, mut cache, mut step,
+                )
+                let wire_body: Vec<u8> = net.tacacs.encode_authen_reply(rep) catch { e => fail .Protocol(e) }
+                step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
+                done
+            },
+            .AuthorRequest(req) => {
+                let resp: net.tacacs.AuthorResponse = handle_author_request(conn, req, config, now_unix, mut cache)
+                let wire_body: Vec<u8> = net.tacacs.encode_author_response(resp) catch { e => fail .Protocol(e) }
+                step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
+                true
+            },
+            .AcctRequest(req) => {
+                let rep: net.tacacs.AcctReply = handle_acct_request(conn, req, config, now_unix)
+                let wire_body: Vec<u8> = net.tacacs.encode_acct_reply(rep) catch { e => fail .Protocol(e) }
+                step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
+                true
+            },
+        }
+        if session_finished && !conn.single_connect_negotiated {
+            step.close_after_send = true
+            break
+        }
+    }
+    step
+}

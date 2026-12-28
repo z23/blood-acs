@@ -1,0 +1,21 @@
+// Clean-room Access Control Server daemon CLI (`blood-acs`):
+// RFC 8907 (TACACS+) & RFC 9887 (TACACS+ over TLS 1.3), ready for future RADIUS/RadSec support.
+//
+// `ffi: Ffi {}` compiles zero C files and declares zero custom symbols; it is
+// required solely so `main` can provide `std.os.Libc` for `getpeername(2)`
+// peer IP resolution until `std.sys.Net` exposes a cross-platform `peer_addr`.
+Package {
+    name: "blood_acs"
+    entry: "blood_acs.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "acs"
+            source: .Path { path: "../../pkg/acs" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    ffi: Ffi {}
+}

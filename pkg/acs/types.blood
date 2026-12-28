@@ -1,0 +1,282 @@
+/// Core configuration, policy, identity, and audit types for the clean-room
+/// RFC 8907 + RFC 9887 TACACS+ server (`namespace acs`).
+namespace acs
+
+/// Current server version string reported by `--version` and logs.
+pub const SERVER_VERSION: str = "0.1.0"
+
+/// Default limits applied when `[limits]` fields are omitted from TOML config.
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 256
+pub const DEFAULT_MAX_SESSIONS_PER_CONN: u64 = 64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u32 = 300_000
+pub const DEFAULT_READ_TIMEOUT_MS: u32 = 30_000
+pub const DEFAULT_WRITE_TIMEOUT_MS: u32 = 15_000
+pub const DEFAULT_AUTH_FAIL_DELAY_MS: u32 = 250
+pub const DEFAULT_MAX_AUTH_ATTEMPTS: u8 = 3
+pub const DEFAULT_MAX_BUFFER_LEN: u64 = 1_048_576
+pub const DEFAULT_GROUP_CACHE_TTL_SECS: u64 = 60
+
+/// Error raised by configuration loading, crypto, policy compilation, or runtime I/O.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Config { detail: str },
+    Toml { line: u64, col: u64, detail: str },
+    Regex { pattern: str, detail: str },
+    BadCidr { value: str },
+    BadAddress { value: str },
+    BadPasswordHash { detail: str },
+    Crypto { detail: str },
+    Protocol(net.tacacs.Error),
+    Ldap(net.ldap.Error),
+    Syslog(net.syslog.Error),
+    Tls { detail: str },
+    Io(std.sys.IoError),
+    PeerDenied { peer: str },
+    SessionLimit,
+    AuthFailed { reason: str },
+    Unsupported { detail: str },
+}
+
+/// An IPv4 or IPv6 CIDR prefix (e.g. `10.0.0.0/8` or `2001:db8::/32`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Cidr {
+    pub ip: std.sys.IpAddr,
+    pub prefix_len: u8,
+}
+
+/// Network listener definition (`[[listener]]` in TOML).
+///
+/// When `tls` is `true`, the listener operates in RFC 9887 TACACS+ over TLS 1.3 mode:
+/// legacy MD5 body obfuscation is forbidden and packets must carry `FLAG_UNENCRYPTED`.
+@derive(std.Eq, std.Show)
+pub struct Listener {
+    pub name: str = "default",
+    pub bind: std.sys.SocketAddr,
+    pub tls: bool = false,
+    pub cert_pem_path: str = "",
+    pub key_pem_path: str = "",
+    pub single_connect: bool = true,
+    pub allow_unencrypted: bool = false,
+}
+
+/// Authorized TACACS+ client (NAS / router / switch) CIDR group (`[[client]]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct NasClient {
+    pub name: str,
+    pub cidrs: Vec<Cidr> = [],
+    pub secret: str = "",
+    pub single_connect: Option<bool> = .None,
+    pub welcome_banner: str = "",
+    pub reject_banner: str = "",
+}
+
+/// Password verification specification for local users and `enable` secrets.
+@derive(std.Eq, std.Show)
+pub enum PasswordSpec {
+    /// PHC-formatted Argon2id (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>`).
+    Argon2id { phc: str },
+    /// PHC-formatted PBKDF2-HMAC-SHA256 (`$pbkdf2-sha256$i=<iter>$<hex-salt>$<hex-hash>`).
+    Pbkdf2Sha256 { phc: str },
+    /// Salted SHA-256 (`$sha256$<hex-salt>$<hex-hash>`).
+    Sha256Salted { phc: str },
+    /// Explicit cleartext (`clear:<secret>`); required only for legacy CHAP/MS-CHAPv1/MS-CHAPv2.
+    Clear { value: str },
+    /// Delegate password verification to the configured LDAP/AD backend.
+    Ldap,
+    /// Account password is locked / login denied.
+    Deny,
+}
+
+/// Locally configured user account (`[[user]]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct LocalUser {
+    pub username: str,
+    pub password: PasswordSpec = .Deny,
+    pub enable_password: Option<PasswordSpec> = .None,
+    pub groups: Vec<str> = [],
+    pub priv_lvl: Option<u8> = .None,
+    pub disabled: bool = false,
+    pub expires_unix: Option<i64> = .None,
+    pub source_cidrs: Vec<Cidr> = [],
+    pub default_service_permit: bool = false,
+}
+
+/// Maps an LDAP / Active Directory group CN or DN to a TACACS+ policy group name.
+@derive(std.Eq, std.Show)
+pub struct GroupMapping {
+    pub ldap_group: str,
+    pub policy_group: str,
+}
+
+/// LDAPv3 / Active Directory authentication & group backend (`[ldap]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct LdapConfig {
+    pub urls: Vec<str> = [],
+    pub tls_mode: net.ldap.TlsMode = .StartTls,
+    pub ca_pem_path: Option<str> = .None,
+    pub timeout_ms: u32 = 5000,
+    pub bind_dn: str = "",
+    pub bind_password: str = "",
+    pub base_dn: str = "",
+    pub user_filter: str = "(uid={user})",
+    pub group_attr: str = "memberOf",
+    pub ad_nested_groups: bool = false,
+    pub group_base_dn: Option<str> = .None,
+    pub group_filter: Option<str> = .None,
+    pub group_map: Vec<GroupMapping> = [],
+    pub default_groups: Vec<str> = [],
+    pub check_ad_uac: bool = true,
+    pub allow_password_change: bool = false,
+    pub cache_ttl_secs: u64 = DEFAULT_GROUP_CACHE_TTL_SECS,
+}
+
+/// Permit / Deny verdict for authorization rules.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum RuleAction {
+    Permit,
+    Deny,
+}
+
+/// RFC 8907 §6 service authorization rule (e.g. `shell`, `junos-exec`, `ppp`).
+@derive(std.Eq, std.Show)
+pub struct ServiceRule {
+    pub service: str,
+    pub protocol: Option<str> = .None,
+    pub default_permit: bool = true,
+    pub set_attrs: Vec<net.tacacs.AvPair> = [],
+}
+
+/// RFC 8907 §6 per-command regex authorization rule.
+@derive(std.Eq, std.Show)
+pub struct CmdRule {
+    pub cmd_pattern: str,
+    pub arg_patterns: Vec<str> = [],
+    pub action: RuleAction = .Permit,
+    pub message: str = "",
+    pub add_attrs: Vec<net.tacacs.AvPair> = [],
+}
+
+/// UTC day-of-week and time-of-day access window.
+/// `days_mask` bit 0 = Sunday .. bit 6 = Saturday (`0x7f` = every day).
+/// `start_minute` / `end_minute` are in `0..=1440` UTC; if `start_minute < end_minute`,
+/// allowed when `start <= minute < end`; if `start_minute > end_minute`, wraps across midnight.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct TimeWindow {
+    pub days_mask: u8 = 0x7fu8,
+    pub start_minute: u16 = 0u16,
+    pub end_minute: u16 = 1440u16,
+}
+
+/// RBAC policy group (`[[group]]` in TOML) supporting inheritance, service AV-pairs,
+/// per-command regex rules, host/source CIDR restrictions, and UTC time windows.
+@derive(std.Eq, std.Show)
+pub struct PolicyGroup {
+    pub name: str,
+    pub parent_groups: Vec<str> = [],
+    pub priv_lvl: Option<u8> = .None,
+    pub enable_password: Option<PasswordSpec> = .None,
+    pub services: Vec<ServiceRule> = [],
+    pub cmd_rules: Vec<CmdRule> = [],
+    pub default_cmd_permit: bool = false,
+    pub allowed_clients: Vec<str> = [],
+    pub allowed_rem_cidrs: Vec<Cidr> = [],
+    pub time_window: Option<TimeWindow> = .None,
+}
+
+/// Syslog transport framing mode.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SyslogTransport {
+    Udp,
+    TcpOctet,
+    TcpNewline,
+}
+
+/// Structured audit and accounting output configuration (`[accounting]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct AccountingConfig {
+    pub jsonl_path: Option<str> = .None,
+    pub syslog_addr: Option<std.sys.SocketAddr> = .None,
+    pub syslog_transport: SyslogTransport = .Udp,
+    pub syslog_facility: net.syslog.Facility = .Local6,
+    pub app_name: str = "blood-acs",
+    pub hostname: str = "localhost",
+    pub log_authen: bool = true,
+    pub log_author: bool = true,
+    pub log_acct: bool = true,
+}
+
+/// Connection, session, and brute-force defense bounds (`[limits]` in TOML).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Limits {
+    pub max_connections: u64 = DEFAULT_MAX_CONNECTIONS,
+    pub max_sessions_per_conn: u64 = DEFAULT_MAX_SESSIONS_PER_CONN,
+    pub idle_timeout_ms: u32 = DEFAULT_IDLE_TIMEOUT_MS,
+    pub read_timeout_ms: u32 = DEFAULT_READ_TIMEOUT_MS,
+    pub write_timeout_ms: u32 = DEFAULT_WRITE_TIMEOUT_MS,
+    pub auth_fail_delay_ms: u32 = DEFAULT_AUTH_FAIL_DELAY_MS,
+    pub max_auth_attempts: u8 = DEFAULT_MAX_AUTH_ATTEMPTS,
+    pub max_buffer_len: u64 = DEFAULT_MAX_BUFFER_LEN,
+}
+
+/// Complete validated TACACS+ daemon configuration.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub listeners: Vec<Listener> = [],
+    pub clients: Vec<NasClient> = [],
+    pub users: Vec<LocalUser> = [],
+    pub groups: Vec<PolicyGroup> = [],
+    pub ldap: Option<LdapConfig> = .None,
+    pub accounting: AccountingConfig = AccountingConfig {},
+    pub limits: Limits = Limits {},
+    pub welcome_banner: str = "",
+    pub reject_banner: str = "Authentication failed.",
+}
+
+/// Resolved identity produced by authentication or authorization directory lookup.
+@derive(std.Eq, std.Show)
+pub struct AuthIdentity {
+    pub username: str,
+    pub groups: Vec<str> = [],
+    pub backend: str = "local",
+    pub dn: str = "",
+    pub priv_lvl: Option<u8> = .None,
+    pub disabled: bool = false,
+    pub expires_unix: Option<i64> = .None,
+    pub source_cidrs: Vec<Cidr> = [],
+    pub default_service_permit: bool = false,
+}
+
+/// Category of an audit/accounting event.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AuditKind {
+    Authen,
+    Author,
+    Acct,
+    System,
+}
+
+pub fn AuditKind.label(k: AuditKind) -> str {
+    match k {
+        .Authen => "authen",
+        .Author => "author",
+        .Acct => "acct",
+        .System => "system",
+    }
+}
+
+/// Structured audit/accounting event emitted to JSONL and/or RFC 5424 Syslog.
+@derive(std.Eq, std.Show)
+pub struct AuditEvent {
+    pub timestamp_unix: i64 = 0,
+    pub kind: AuditKind,
+    pub client_name: str = "",
+    pub client_ip: str = "",
+    pub user: str = "",
+    pub port: str = "",
+    pub rem_addr: str = "",
+    pub service: str = "",
+    pub action: str = "",
+    pub status: str = "",
+    pub detail: str = "",
+    pub args: Vec<str> = [],
+}

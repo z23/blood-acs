@@ -1,0 +1,722 @@
+/// Live end-to-end integration tests for `acs`:
+/// 1. Live RFC 8907 TCP server tested with `net.tacacs.TcpClient` (ASCII/PAP/CHAP/MS-CHAPv1/v2,
+///    Enable, Service + Command Authorization, Accounting + live RFC 5424 UDP Syslog delivery).
+/// 2. Live RFC 9887 TACACS+ over TLS 1.3 server (verified PEM cert/key, cleartext-flagged exchange
+///    over TLS 1.3, and strict rejection of forbidden MD5-obfuscated packets over TLS).
+/// 3. Live End-to-End TACACS+ + Live Loopback LDAPv3 Directory (AD nested groups, AD `data 773`
+///    sub-code, GroupCache authorization, RFC 3062 ChangePass, and live `Runtime.reload_config`).
+namespace acs
+
+priv fn bind_ephemeral() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port: u16 = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    (move fd, port)
+}
+
+priv fn pem_encode(label: str, der: [u8]) -> Vec<u8> {
+    let b64: str = b64_encode_nopad(der)
+    let rem: u64 = b64.len() % 4u64
+    let padded: str = b64.clone()
+    if rem == 2u64 { padded.push("==") } else if rem == 3u64 { padded.push("=") }
+    let out: str = "-----BEGIN ${label}-----\n"
+    let i: u64 = 0
+    while i < padded.len() {
+        let end: u64 = if i + 64u64 < padded.len() { i + 64u64 } else { padded.len() }
+        out.push(padded[i..end])
+        out.push("\n")
+        i = end
+    }
+    out.push("-----END ${label}-----\n")
+    std.bytes.of_str(out)
+}
+
+priv fn der_len_push(n: u64, mut out: std.bytes.Bytes) {
+    if n < 128u64 {
+        out.push_byte(n.to_u8())
+    } else if n < 256u64 {
+        out.push_byte(0x81u8)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x82u8)
+        out.push_byte(((n >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((n & 0xffu64).to_u8())
+    }
+}
+
+/// Builds a minimal SEC1 `EC PRIVATE KEY` DER encoding for P-256 scalar `key` (RFC 5915 §3).
+priv fn p256_sec1_der(key: [u8; 32]) -> Vec<u8> {
+    // SEQUENCE { INTEGER 1, OCTET STRING (32B key), [0] OID 1.2.840.10045.3.1.7 }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // version = 1
+    body.push_bytes([0x02u8, 0x01u8, 0x01u8])
+    // privateKey OCTET STRING (32 bytes)
+    body.push_bytes([0x04u8, 0x20u8])
+    body.push_bytes(key)
+    // [0] parameters: OID prime256v1 (1.2.840.10045.3.1.7)
+    body.push_bytes([0xa0u8, 0x0au8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8])
+
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_byte(0x30u8)
+    der_len_push(body.len(), mut seq)
+    seq.push_bytes(body.view_of())
+    seq.into_vec()
+}
+
+priv fn make_test_tls_material() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "tacacsd test ca",
+        key: ca_key,
+        serial: [0x01u8; 16],
+        validity,
+    }) catch { e => fail .Tls { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x02u8; 16],
+    ) catch { e => fail .Tls { detail: std.text.show(e) } }
+
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .Tls { detail: std.text.show(e) } }
+
+    // Chain PEM = leaf + ca; Key PEM = SEC1 EC PRIVATE KEY.
+    let chain_pem: std.bytes.Bytes = std.bytes.Bytes.new()
+    chain_pem.push_bytes(pem_encode("CERTIFICATE", leaf_der.view_of()).view_of())
+    chain_pem.push_bytes(pem_encode("CERTIFICATE", ca_der.view_of()).view_of())
+    let key_pem: Vec<u8> = pem_encode("EC PRIVATE KEY", p256_sec1_der(leaf_key).view_of())
+    (chain_pem.into_vec(), move key_pem, move roots)
+}
+
+priv fn tls_client_connect(
+    port: u16,
+    move roots: tls.TrustStore,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }),
+    ) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let sn: tls.ServerName = tls.ServerName.parse("127.0.0.1") catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Tls { detail: std.text.show(e) }
+        }
+    }
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name: sn, roots }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let seed: [u8; 32] = [0x33u8; 32]
+    let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
+    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break move stream,
+            .Ok(.Waiting { hs: waiting }) => {
+                let cur_ns: u64 = std.perf.now_ns()
+                if cur_ns >= dl {
+                    waiting.close()
+                    fail .Protocol(.Timeout)
+                }
+                match try wait_fd_ns(waiting.borrow_fd(), waiting.wants_write(), dl - cur_ns) {
+                    .Ok(true) => continue(waiting),
+                    _ => {
+                        waiting.close()
+                        fail .Protocol(.Timeout)
+                    },
+                }
+            },
+            .Err(e) => fail .Tls { detail: std.text.show(e) },
+        }
+    }
+}
+
+priv fn tls_client_recv_pkt(
+    move stream: tls.io.Stream,
+) -> (tls.io.Stream, Result<(net.tacacs.Header, Vec<u8>), Error>) needs { std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move stream
+    let framer: net.tacacs.TcpStream = net.tacacs.TcpStream.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
+    loop {
+        buf.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut buf)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 {
+                    if (try framer.push(buf.view_of())) is .Err(e) {
+                        return (move cur, .Err(.Protocol(e)))
+                    }
+                    match try framer.next_raw_packet() {
+                        .Ok(.Some(pkt)) => return (move cur, .Ok(move pkt)),
+                        .Ok(.None) => (),
+                        .Err(e) => return (move cur, .Err(.Protocol(e))),
+                    }
+                }
+            },
+            .Blocked => {
+                let now_ns: u64 = std.perf.now_ns()
+                if now_ns >= dl { return (move cur, .Err(.Protocol(.Timeout))) }
+                match try wait_fd_ns(cur.borrow_fd(), cur.wants_write(), dl - now_ns) {
+                    .Ok(true) => (),
+                    _ => return (move cur, .Err(.Protocol(.Timeout))),
+                }
+            },
+            .Ended => return (move cur, .Err(.Protocol(.ConnectionClosed))),
+            .Failed { error } => return (move cur, .Err(.Tls { detail: std.text.show(error) })),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Live RFC 8907 TCP server + net.tacacs.TcpClient + live RFC 5424 Syslog
+// ---------------------------------------------------------------------------
+
+test "live RFC 8907 TCP server: ASCII/PAP/CHAP/MS-CHAPv1/v2, Enable, AuthZ, Acct, and RFC 5424 Syslog" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        PeerLookup.Loopback,
+        Directory.Disabled,
+        AuditSink.Live,
+    } {
+        // Bind a live UDP Syslog receiver to verify RFC 5424 audit delivery.
+        let syslog_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move syslog_fd)
+        let syslog_port: u16 = std.sys.Net.local_port(syslog_fd)?
+
+        let (tac_fd, tac_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move tac_fd)
+
+        let secret: str = "isp-tacacs-secret"
+        let salt: [u8; 16] = [0x42u8; 16]
+        let a2_hash: str = hash_argon2id("alice-argon2", salt, 64u32, 1u32, 1u32)?
+        let enable_hash: str = hash_pbkdf2_sha256("en-secret", salt, 500u32)?
+
+        let cfg: Config = Config {
+            listeners: [Listener { name: "tcp", bind: std.sys.SocketAddr.localhost(tac_port), single_connect: true }],
+            clients: [NasClient { name: "lab-r1", cidrs: [parse_cidr("127.0.0.1/32")?], secret: secret.clone() }],
+            groups: [PolicyGroup {
+                name: "netops",
+                priv_lvl: .Some(15u8),
+                enable_password: .Some(parse_password_spec(enable_hash)?),
+                default_cmd_permit: true,
+                services: [ServiceRule {
+                    service: "shell",
+                    set_attrs: [
+                        net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true },
+                        net.tacacs.AvPair { key: "role", value: "network-admin", mandatory: true },
+                    ],
+                }],
+                cmd_rules: [
+                    CmdRule { cmd_pattern: "^reload$", action: .Deny, message: "change ticket required" },
+                ],
+            }],
+            users: [
+                LocalUser {
+                    username: "alice",
+                    password: parse_password_spec(a2_hash)?,
+                    groups: ["netops"],
+                },
+                LocalUser {
+                    username: "chapuser",
+                    password: .Clear { value: "chap-pw" },
+                    groups: ["netops"],
+                },
+            ],
+            accounting: AccountingConfig {
+                syslog_addr: .Some(std.sys.SocketAddr.localhost(syslog_port)),
+                syslog_transport: .Udp,
+                syslog_facility: .Local6,
+                hostname: "tac01.test",
+            },
+            limits: Limits { auth_fail_delay_ms: 0u32 },
+        }
+        let rt: Runtime = Runtime.new(cfg)
+        defer rt.close()
+
+        scope {
+            let srv = fork {
+                let _ = match try run_listener_loop(tac_fd, cfg.listeners[0], rt, [], []) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res = try {
+                let copts: net.tacacs.ClientOptions = net.tacacs.ClientOptions {
+                    server: std.sys.SocketAddr.localhost(tac_port),
+                    secret: secret.clone(),
+                    timeout_ms: 4000u32,
+                    single_connect: true,
+                }
+                let tc: net.tacacs.TcpClient = net.tacacs.TcpClient.open(copts)?
+                defer tc.close()
+
+                // 1. ASCII multi-round login (Argon2id verified).
+                let r_ascii: net.tacacs.AuthenReply = tc.authenticate_ascii(net.tacacs.LoginRequest {
+                    user: "alice", password: "alice-argon2", port: "vty0", rem_addr: "192.0.2.5",
+                })?
+                assert r_ascii.status is .Pass
+
+                // 2. Wrong password ASCII login -> Fail.
+                let r_bad: net.tacacs.AuthenReply = tc.authenticate_ascii(net.tacacs.LoginRequest {
+                    user: "alice", password: "wrong", port: "vty0", rem_addr: "192.0.2.5",
+                })?
+                assert r_bad.status is .Fail
+
+                // 3. PAP login over same SINGLE_CONNECT socket.
+                let r_pap: net.tacacs.AuthenReply = tc.authenticate_pap(net.tacacs.LoginRequest {
+                    user: "alice", password: "alice-argon2", port: "vty0", rem_addr: "192.0.2.5",
+                })?
+                assert r_pap.status is .Pass
+
+                // 4. CHAP (MD5), MS-CHAPv1, and MS-CHAPv2 single-round verifications.
+                let chap_req: net.tacacs.LoginRequest = net.tacacs.LoginRequest {
+                    user: "chapuser", password: "chap-pw", port: "vty0", rem_addr: "192.0.2.5",
+                }
+                let r_chap: net.tacacs.AuthenReply = tc.authenticate_chap(chap_req)?
+                assert r_chap.status is .Pass
+                let r_ms1: net.tacacs.AuthenReply = tc.authenticate_mschap(chap_req)?
+                assert r_ms1.status is .Pass
+                let r_ms2: net.tacacs.AuthenReply = tc.authenticate_mschap2(chap_req)?
+                assert r_ms2.status is .Pass
+
+                // 5. Enable password (group PBKDF2-HMAC-SHA256).
+                let r_en: net.tacacs.AuthenReply = tc.enable(net.tacacs.LoginRequest {
+                    user: "alice", password: "en-secret", port: "vty0", rem_addr: "192.0.2.5",
+                }, 15u8)?
+                assert r_en.status is .Pass
+                let r_en_bad: net.tacacs.AuthenReply = tc.enable(net.tacacs.LoginRequest {
+                    user: "alice", password: "wrong", port: "vty0", rem_addr: "192.0.2.5",
+                }, 15u8)?
+                assert r_en_bad.status is .Fail
+
+                // 6. Service + Command Authorization.
+                let a_shell: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_exec_args(),
+                })?
+                assert a_shell.status is .PassAdd
+                let a_show: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_command_args("show", ["version"]),
+                })?
+                assert a_show.status is .PassAdd
+                let a_reload: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_command_args("reload", []),
+                })?
+                assert a_reload.status is .Fail && a_reload.server_msg == "change ticket required"
+
+                // 7. Accounting Start & Stop.
+                let acct: net.tacacs.AcctReply = tc.account(net.tacacs.AcctRequest {
+                    flags: net.tacacs.ACCT_FLAG_STOP,
+                    user: "alice",
+                    args: net.tacacs.acct_shell_args("42", "show version"),
+                })?
+                assert acct.status is .Success
+            }
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move srv)
+            client_res?
+
+            // Verify at least one valid RFC 5424 Syslog datagram arrived on our UDP collector.
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+            let dinfo = std.sys.Net.recv_from(syslog_fd, mut rx, 2048u64)?
+            assert dinfo.len > 0u64
+            let smsg: net.syslog.Message = net.syslog.decode_rfc5424(
+                std.text.from_utf8_slice(rx.view_of())?,
+            )?
+            assert smsg.find_sd_param("tacacs@32473", "client") == .Some("lab-r1")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Live RFC 9887 TACACS+ over TLS 1.3
+// ---------------------------------------------------------------------------
+
+test "live RFC 9887 TACACS+ over TLS 1.3: cleartext-flagged exchange succeeds, obfuscated packet rejected" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        PeerLookup.Loopback,
+        Directory.Disabled,
+        AuditSink.Null,
+    } {
+        let (cert_pem, key_pem, roots1): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_test_tls_material()?
+        let (_, _, roots2): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_test_tls_material()?
+        let (tac_fd, tac_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move tac_fd)
+
+        let cfg: Config = Config {
+            listeners: [Listener {
+                name: "tls300",
+                bind: std.sys.SocketAddr.localhost(tac_port),
+                tls: true,
+                single_connect: true,
+            }],
+            clients: [NasClient { name: "tls-nas", cidrs: [parse_cidr("127.0.0.1/32")?], secret: "" }],
+            groups: [PolicyGroup {
+                name: "ops",
+                priv_lvl: .Some(15u8),
+                services: [ServiceRule { service: "shell", set_attrs: [net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true }] }],
+            }],
+            users: [LocalUser { username: "tlsuser", password: .Clear { value: "tls-pw" }, groups: ["ops"] }],
+            limits: Limits { auth_fail_delay_ms: 0u32 },
+        }
+        let rt: Runtime = Runtime.new(cfg)
+        defer rt.close()
+
+        scope {
+            let srv = fork {
+                let _ = match try run_listener_loop(tac_fd, cfg.listeners[0], rt, cert_pem, key_pem) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res = try {
+                let pap_body: Vec<u8> = net.tacacs.encode_authen_start(net.tacacs.AuthenStart {
+                    action: .Login, authen_type: .Pap, user: "tlsuser", data: std.bytes.of_str("tls-pw"),
+                }) catch { e => fail Error.Protocol(e) }
+                let pap_pkt: Vec<u8> = net.tacacs.encode_packet(
+                    net.tacacs.Header {
+                        kind: .Authen,
+                        seq_no: 1u8,
+                        flags: net.tacacs.FLAG_UNENCRYPTED | net.tacacs.FLAG_SINGLE_CONNECT,
+                        session_id: 1001u32,
+                    },
+                    pap_body.view_of(),
+                    b"",
+                ) catch { e => fail Error.Protocol(e) }
+                let authz_body: Vec<u8> = net.tacacs.encode_author_request(net.tacacs.AuthorRequest {
+                    user: "tlsuser",
+                    args: net.tacacs.shell_exec_args(),
+                }) catch { e => fail Error.Protocol(e) }
+                let authz_pkt: Vec<u8> = net.tacacs.encode_packet(
+                    net.tacacs.Header {
+                        kind: .Author,
+                        seq_no: 1u8,
+                        flags: net.tacacs.FLAG_UNENCRYPTED | net.tacacs.FLAG_SINGLE_CONNECT,
+                        session_id: 1002u32,
+                    },
+                    authz_body.view_of(),
+                    b"",
+                ) catch { e => fail Error.Protocol(e) }
+                let bad_pkt: Vec<u8> = net.tacacs.encode_packet(
+                    net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: 0u8, session_id: 2001u32 },
+                    pap_body.view_of(),
+                    b"forbidden-key",
+                ) catch { e => fail Error.Protocol(e) }
+
+                // Connection 1: RFC 9887 compliant cleartext-flagged PAP + Shell Author over TLS 1.3.
+                let s1: tls.io.Stream = tls_client_connect(tac_port, move roots1)?
+                let (s1b, werr) = send_all_tls(move s1, pap_pkt.view_of(), 4000u32)
+                if werr is .Some(e) {
+                    let _ = s1b.shutdown_write().close()
+                    fail e
+                }
+                let (s1c, r1) = tls_client_recv_pkt(move s1b)
+                let (h1, b1) = match r1 {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        let _ = s1c.shutdown_write().close()
+                        fail e
+                    },
+                }
+                assert (h1.flags & net.tacacs.FLAG_UNENCRYPTED) != 0u8
+                let rep1: net.tacacs.AuthenReply = net.tacacs.decode_authen_reply(b1.view_of()) catch {
+                    e => {
+                        let _ = s1c.shutdown_write().close()
+                        fail Error.Protocol(e)
+                    }
+                }
+                assert rep1.status is .Pass
+
+                // Second request on same TLS SINGLE_CONNECT stream: Shell Authorization.
+                let (s1d, werr2) = send_all_tls(move s1c, authz_pkt.view_of(), 4000u32)
+                if werr2 is .Some(e) {
+                    let _ = s1d.shutdown_write().close()
+                    fail e
+                }
+                let (s1e, r2) = tls_client_recv_pkt(move s1d)
+                let _ = s1e.shutdown_write().close()
+                let (_, b2) = r2?
+                let rep2: net.tacacs.AuthorResponse = net.tacacs.decode_author_response(b2.view_of()) catch {
+                    e => fail Error.Protocol(e)
+                }
+                assert rep2.status is .PassAdd
+
+                // Connection 2: Forbidden MD5-obfuscated packet over TLS 1.3 MUST be rejected/closed.
+                let s2: tls.io.Stream = tls_client_connect(tac_port, move roots2)?
+                let (s2b, _) = send_all_tls(move s2, bad_pkt.view_of(), 4000u32)
+                let (s2c, bad_res) = tls_client_recv_pkt(move s2b)
+                let _ = s2c.shutdown_write().close()
+                assert bad_res is .Err(_)
+            }
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move srv)
+            client_res?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Live End-to-End TACACS+ + Live Loopback LDAPv3 Directory + Live Reload
+// ---------------------------------------------------------------------------
+
+priv fn ldap_oracle_read(fd: std.os.Fd, mut s: net.ldap.Stream) -> Option<net.ldap.Message> needs { std.sys.Net } {
+    match try s.next_message() {
+        .Ok(.Some(m)) => return .Some(m),
+        .Ok(.None) => (),
+        .Err(_) => return .None,
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        tmp.clear()
+        match try std.sys.Net.recv_upto(fd, mut tmp, 4096u64) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => {
+                if (try s.push(tmp.view_of())) is .Err(_) { return .None }
+                match try s.next_message() {
+                    .Ok(.Some(m)) => return .Some(m),
+                    .Ok(.None) => (),
+                    .Err(_) => return .None,
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn ldap_oracle_send(fd: std.os.Fd, msg: net.ldap.Message) -> bool needs { std.sys.Net } {
+    let wire: Vec<u8> = match try net.ldap.encode_message(msg) {
+        .Ok(w) => w,
+        .Err(_) => return false,
+    }
+    (try std.sys.Net.send(fd, wire.view_of())) is .Ok(_)
+}
+
+priv fn serve_ldap_oracle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let framer: net.ldap.Stream = net.ldap.Stream.new()
+    while ldap_oracle_read(fd, mut framer) is .Some(msg) {
+        let id: i32 = msg.id
+        match msg.op {
+            .UnbindRequest => break,
+            .BindRequest(br) => {
+                let res: net.ldap.OpResult = match br.auth {
+                    .Simple { password } => {
+                        if (br.dn == "cn=svc,dc=corp,dc=local" && password == "svc-pw")
+                            || (br.dn == "cn=alice,ou=Users,dc=corp,dc=local" && password == "ldap-alice-pw") {
+                            net.ldap.OpResult { code: .Success }
+                        } else if br.dn == "cn=expired,ou=Users,dc=corp,dc=local" {
+                            net.ldap.OpResult {
+                                code: .InvalidCredentials,
+                                diagnostic: "80090308: LdapErr: DSID-0C090442, comment: AcceptSecurityContext error, data 773, v4563",
+                            }
+                        } else {
+                            net.ldap.OpResult { code: .InvalidCredentials, diagnostic: "bad password" }
+                        }
+                    },
+                    .Sasl { .. } => net.ldap.OpResult { code: .AuthMethodNotSupported },
+                }
+                if !ldap_oracle_send(fd, net.ldap.Message { id, op: .BindResponse(net.ldap.BindResponse { result: res }) }) { break }
+            },
+            .SearchRequest(sr) => {
+                let fstr: str = net.ldap.format_filter(sr.filter)
+                if sr.base_dn.is_empty() && sr.scope is .Base {
+                    // Root DSE (OpenLDAP-style supporting RFC 3062 Password Modify).
+                    let _ = ldap_oracle_send(fd, net.ldap.Message {
+                        id,
+                        op: .SearchResultEntry(net.ldap.SearchEntry {
+                            dn: "",
+                            attrs: [net.ldap.Attribute {
+                                name: "supportedExtension",
+                                values: [std.bytes.of_str(net.ldap.OID_PASSWORD_MODIFY)],
+                            }],
+                        }),
+                    })
+                    let _ = ldap_oracle_send(fd, net.ldap.Message { id, op: .SearchResultDone(net.ldap.OpResult { code: .Success }) })
+                } else if fstr == "(uid=alice)" {
+                    let _ = ldap_oracle_send(fd, net.ldap.Message {
+                        id,
+                        op: .SearchResultEntry(net.ldap.SearchEntry {
+                            dn: "cn=alice,ou=Users,dc=corp,dc=local",
+                            attrs: [
+                                net.ldap.Attribute { name: "memberOf", values: [std.bytes.of_str("CN=NetOps-Admins,OU=Groups,DC=corp,DC=local")] },
+                                net.ldap.Attribute { name: "userAccountControl", values: [std.bytes.of_str("512")] },
+                            ],
+                        }),
+                    })
+                    let _ = ldap_oracle_send(fd, net.ldap.Message { id, op: .SearchResultDone(net.ldap.OpResult { code: .Success }) })
+                } else if fstr == "(uid=expired)" {
+                    let _ = ldap_oracle_send(fd, net.ldap.Message {
+                        id,
+                        op: .SearchResultEntry(net.ldap.SearchEntry {
+                            dn: "cn=expired,ou=Users,dc=corp,dc=local",
+                            attrs: [net.ldap.Attribute { name: "memberOf", values: [std.bytes.of_str("CN=NetOps-Admins,OU=Groups,DC=corp,DC=local")] }],
+                        }),
+                    })
+                    let _ = ldap_oracle_send(fd, net.ldap.Message { id, op: .SearchResultDone(net.ldap.OpResult { code: .Success }) })
+                } else {
+                    let _ = ldap_oracle_send(fd, net.ldap.Message { id, op: .SearchResultDone(net.ldap.OpResult { code: .Success }) })
+                }
+            },
+            .ExtendedRequest(er) => {
+                let code: net.ldap.ResultCode = if er.oid == net.ldap.OID_PASSWORD_MODIFY { .Success } else { .ProtocolError }
+                let _ = ldap_oracle_send(fd, net.ldap.Message {
+                    id,
+                    op: .ExtendedResponse(net.ldap.ExtendedResponse { result: net.ldap.OpResult { code } }),
+                })
+            },
+            _ => break,
+        }
+    }
+}
+
+test "live end-to-end TACACS+ backed by live loopback LDAPv3: auth, AD subcode, group authz, ChangePass, and live reload" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        PeerLookup.Loopback,
+        Directory.Live,
+        AuditSink.Null,
+    } {
+        let (ldap_fd, ldap_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move ldap_fd)
+        let (tac_fd, tac_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move tac_fd)
+
+        let secret: str = "ldap-tacacs-key"
+        let cfg1: Config = Config {
+            listeners: [Listener { name: "tcp", bind: std.sys.SocketAddr.localhost(tac_port), single_connect: true }],
+            clients: [NasClient { name: "dc-leaf", cidrs: [parse_cidr("127.0.0.1/32")?], secret: secret.clone() }],
+            ldap: .Some(LdapConfig {
+                urls: ["ldap://127.0.0.1:${ldap_port}"],
+                tls_mode: .Plain,
+                timeout_ms: 4000u32,
+                bind_dn: "cn=svc,dc=corp,dc=local",
+                bind_password: "svc-pw",
+                base_dn: "dc=corp,dc=local",
+                user_filter: "(uid={user})",
+                group_map: [GroupMapping { ldap_group: "NetOps-Admins", policy_group: "netops" }],
+                allow_password_change: true,
+                cache_ttl_secs: 60u64,
+            }),
+            groups: [PolicyGroup {
+                name: "netops",
+                priv_lvl: .Some(15u8),
+                default_cmd_permit: false,
+                services: [ServiceRule {
+                    service: "shell",
+                    set_attrs: [net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true }],
+                }],
+                cmd_rules: [
+                    CmdRule { cmd_pattern: "^show$", action: .Permit },
+                ],
+            }],
+            limits: Limits { auth_fail_delay_ms: 0u32 },
+        }
+        let rt: Runtime = Runtime.new(cfg1)
+        defer rt.close()
+
+        scope {
+            // Loopback LDAPv3 oracle serving up to 3 connections (alice auth, expired auth, alice ChangePass).
+            let ldap_srv = fork {
+                for _ in 0..3u64 {
+                    match try std.sys.Net.accept(ldap_fd) {
+                        .Ok(c) => serve_ldap_oracle_conn(move c),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            let tac_srv = fork {
+                let _ = match try run_listener_loop(tac_fd, cfg1.listeners[0], rt, [], []) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res = try {
+                let tc: net.tacacs.TcpClient = net.tacacs.TcpClient.open(net.tacacs.ClientOptions {
+                    server: std.sys.SocketAddr.localhost(tac_port),
+                    secret: secret.clone(),
+                    timeout_ms: 4000u32,
+                    single_connect: true,
+                })?
+                defer tc.close()
+
+                // 1. PAP login for LDAP user `alice` -> Pass + cached `netops` group!
+                let r1: net.tacacs.AuthenReply = tc.authenticate_pap(net.tacacs.LoginRequest {
+                    user: "alice", password: "ldap-alice-pw",
+                })?
+                assert r1.status is .Pass
+
+                // 2. AD `data 773` expired/must-reset password surfaces actionable diagnostic!
+                let r2: net.tacacs.AuthenReply = tc.authenticate_pap(net.tacacs.LoginRequest {
+                    user: "expired", password: "old",
+                })?
+                assert r2.status is .Fail
+                assert r2.server_msg == "Authentication failed (user must reset password)."
+
+                // 3. Authorization uses cached LDAP `NetOps-Admins` -> `netops` group (no extra LDAP hit!).
+                let a1: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_command_args("show", ["bgp"]),
+                })?
+                assert a1.status is .PassAdd
+                let a2: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_command_args("configure", ["terminal"]),
+                })?
+                assert a2.status is .Fail
+
+                // 4. Multi-round RFC 8907 ChangePass triggers live RFC 3062 Password Modify on LDAP server!
+                let chp: net.tacacs.AuthenReply = tc.change_password(
+                    net.tacacs.LoginRequest { user: "alice", password: "ldap-alice-pw", port: "vty0", rem_addr: "192.0.2.5" },
+                    "NewStr0ng#Pw",
+                )?
+                assert chp.status is .Pass
+
+                // 5. Live config reload (SIGHUP mechanism): add local override permitting `configure`!
+                let cfg2: Config = cfg1.clone()
+                cfg2.users.push(LocalUser { username: "alice", password: .Clear { value: "x" }, groups: ["netops"] })
+                cfg2.groups[0].default_cmd_permit = true
+                assert rt.reload_config(cfg2) == 1u64
+
+                let a3: net.tacacs.AuthorResponse = tc.authorize(net.tacacs.AuthorRequest {
+                    user: "alice",
+                    args: net.tacacs.shell_command_args("configure", ["terminal"]),
+                })?
+                assert a3.status is .PassAdd
+            }
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move tac_srv)
+            let _ = std.tasks.Task.join(move ldap_srv)
+            client_res?
+        }
+    }
+}

@@ -1,0 +1,656 @@
+/// TOML configuration loader, `${ENV_VAR}` secret expansion, and eager semantic validator
+/// (`namespace acs`). Zero FFI, zero `std.Unsafe`.
+namespace acs
+
+/// Expands `${VAR}` placeholders using `std.sys.Env.var`, failing `.Config` if a referenced
+/// variable is unset or malformed (`${` without closing `}`).
+pub fn expand_env_vars(raw: str) -> str needs { std.sys.Env } fails { Error } {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: str = ""
+    let i: u64 = 0
+    let lit_start: u64 = 0
+    while i < n {
+        if b[i] == 0x24u8 && i + 1u64 < n && b[i + 1u64] == 0x7bu8 {
+            if i > lit_start { out.push(raw[lit_start..i]) }
+            let name_start: u64 = i + 2u64
+            let j: u64 = name_start
+            while j < n && b[j] != 0x7du8 { j += 1u64 }
+            if j >= n || j == name_start {
+                fail .Config { detail: "unterminated or empty env placeholder in config value" }
+            }
+            let var_name: str = raw[name_start..j].clone()
+            let .Some(val) = std.sys.Env.var(var_name) else {
+                fail .Config { detail: "environment variable '${var_name}' is not set" }
+            }
+            out.push(val)
+            i = j + 1u64
+            lit_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if lit_start < n { out.push(raw[lit_start..n]) }
+    out
+}
+
+priv fn get_str_vec(tbl: toml.Value, key: str) -> Vec<str> fails { Error } {
+    let .Some(items) = tbl.get_array(key) else { return [] }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .Str { v } => out.push(v.clone()),
+            _ => fail .Config { detail: "expected string array for '${key}'" },
+        }
+    }
+    out
+}
+
+priv fn parse_cidrs_field(tbl: toml.Value, key: str) -> Vec<Cidr> fails { Error } {
+    let raw: Vec<str> = get_str_vec(tbl, key)?
+    let out: Vec<Cidr> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        out.push(parse_cidr(raw[i])?)
+    }
+    out
+}
+
+priv fn parse_socket_addr(raw: str) -> std.sys.SocketAddr fails { Error } {
+    std.sys.SocketAddr.parse_bytes(raw) catch {
+        std.Malformed { .. } => fail .BadAddress { value: raw.clone() }
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c >= 0x41u8 && c <= 0x5au8 {
+            out.push_byte((c + 32u8) & 0x7fu8)
+            i += 1u64
+        } else if c < 0x80u8 {
+            out.push_byte(c & 0x7fu8)
+            i += 1u64
+        } else {
+            let start: u64 = i
+            i += 1u64
+            while i < b.len() && b[i] >= 0x80u8 { i += 1u64 }
+            out.push(s[start..i])
+        }
+    }
+    out
+}
+
+priv fn parse_hhmm(raw: str) -> u16 fails { Error } {
+    let b: [u8] = raw
+    if b.len() != 5u64 || b[2] != 0x3au8 {
+        fail .Config { detail: "invalid HH:MM time '${raw}'" }
+    }
+    for idx in [0u64, 1u64, 3u64, 4u64] {
+        if b[idx] < 0x30u8 || b[idx] > 0x39u8 {
+            fail .Config { detail: "invalid HH:MM time '${raw}'" }
+        }
+    }
+    let hh: u16 = ((b[0] - 0x30u8).to_u16() * 10u16) + (b[1] - 0x30u8).to_u16()
+    let mm: u16 = ((b[3] - 0x30u8).to_u16() * 10u16) + (b[4] - 0x30u8).to_u16()
+    if (hh == 24u16 && mm == 0u16) { return 1440u16 }
+    if hh >= 24u16 || mm >= 60u16 {
+        fail .Config { detail: "out-of-range HH:MM time '${raw}'" }
+    }
+    hh * 60u16 + mm
+}
+
+priv fn day_bit(name: str) -> Option<u8> {
+    let low: str = ascii_lower_str(name)
+    if low == "sun" || low == "sunday" { return .Some(0u8) }
+    if low == "mon" || low == "monday" { return .Some(1u8) }
+    if low == "tue" || low == "tuesday" { return .Some(2u8) }
+    if low == "wed" || low == "wednesday" { return .Some(3u8) }
+    if low == "thu" || low == "thursday" { return .Some(4u8) }
+    if low == "fri" || low == "friday" { return .Some(5u8) }
+    if low == "sat" || low == "saturday" { return .Some(6u8) }
+    .None
+}
+
+priv fn parse_days_mask(raw: str) -> u8 fails { Error } {
+    let low: str = ascii_lower_str(raw)
+    if low == "*" || low == "all" || low == "daily" { return 0x7fu8 }
+    if low == "weekdays" { return 0x3eu8 } // Mon..Fri (bits 1..5)
+    if low == "weekends" { return 0x41u8 } // Sun (0) + Sat (6)
+    let mask: u8 = 0u8
+    let b: [u8] = low
+    let start: u64 = 0
+    for i in 0..(b.len() + 1u64) {
+        if i == b.len() || b[i] == 0x2cu8 {
+            let tok: str = low[start..i].clone()
+            let tb: [u8] = tok
+            let dash: Option<u64> = .None
+            for j in 0..tb.len() {
+                if tb[j] == 0x2du8 { dash = .Some(j); break }
+            }
+            match dash {
+                .Some(dpos) => {
+                    let .Some(sbit) = day_bit(tok[0..dpos].clone()) else {
+                        fail .Config { detail: "unknown day in time_window: '${tok}'" }
+                    }
+                    let .Some(ebit) = day_bit(tok[(dpos + 1u64)..tb.len()].clone()) else {
+                        fail .Config { detail: "unknown day in time_window: '${tok}'" }
+                    }
+                    let cur: u8 = sbit
+                    loop {
+                        mask = mask | (1u8 << cur)
+                        if cur == ebit { break }
+                        cur = (cur + 1u8) % 7u8
+                    }
+                },
+                .None => {
+                    let .Some(bit) = day_bit(tok) else {
+                        fail .Config { detail: "unknown day in time_window: '${tok}'" }
+                    }
+                    mask = mask | (1u8 << bit)
+                },
+            }
+            start = i + 1u64
+        }
+    }
+    if mask == 0u8 { fail .Config { detail: "empty time_window days" } }
+    mask
+}
+
+priv fn parse_time_window(tbl: toml.Value) -> TimeWindow fails { Error } {
+    let days_str: str = tbl.get_str("days") ?? "*"
+    let start_str: str = tbl.get_str("start") ?? "00:00"
+    let end_str: str = tbl.get_str("end") ?? "24:00"
+    TimeWindow {
+        days_mask: parse_days_mask(days_str)?,
+        start_minute: parse_hhmm(start_str)?,
+        end_minute: parse_hhmm(end_str)?,
+    }
+}
+
+priv fn parse_av_list(tbl: toml.Value, key: str) -> Vec<net.tacacs.AvPair> fails { Error } {
+    let raw: Vec<str> = get_str_vec(tbl, key)?
+    let out: Vec<net.tacacs.AvPair> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let pair: net.tacacs.AvPair = net.tacacs.AvPair.parse(raw[i]) catch {
+            e => fail .Protocol(e)
+        }
+        out.push(pair)
+    }
+    out
+}
+
+priv fn parse_u8_range(val: i64, max_val: i64, field: str) -> u8 fails { Error } {
+    if val < 0i64 || val > max_val {
+        fail .Config { detail: "'${field}' out of range (0..=${max_val})" }
+    }
+    val.to_u8()
+}
+
+priv fn parse_u32_pos(val: i64, field: str) -> u32 fails { Error } {
+    if val < 0i64 || val > 4_294_967_295i64 {
+        fail .Config { detail: "'${field}' out of range" }
+    }
+    val.to_u32()
+}
+
+priv fn parse_u64_pos(val: i64, field: str) -> u64 fails { Error } {
+    if val <= 0i64 {
+        fail .Config { detail: "'${field}' must be positive" }
+    }
+    val.to_u64()
+}
+
+priv fn parse_listeners(doc: toml.Value) -> Vec<Listener> fails { Error } {
+    let .Some(items) = doc.get_array("listener") else { return [] }
+    let out: Vec<Listener> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let t: toml.Value = items[i]
+        let name: str = t.get_str("name") ?? "listener-${i}"
+        let .Some(bind_str) = t.get_str("bind") else {
+            fail .Config { detail: "listener '${name}' is missing required 'bind' address" }
+        }
+        let bind: std.sys.SocketAddr = parse_socket_addr(bind_str)?
+        let tls_on: bool = t.get_bool("tls") ?? false
+        let cert_pem_path: str = t.get_str("cert_pem") ?? ""
+        let key_pem_path: str = t.get_str("key_pem") ?? ""
+        let single_connect: bool = t.get_bool("single_connect") ?? true
+        let allow_unencrypted: bool = t.get_bool("allow_unencrypted") ?? false
+        if tls_on && (cert_pem_path.is_empty() || key_pem_path.is_empty()) {
+            fail .Config { detail: "TLS listener '${name}' requires both 'cert_pem' and 'key_pem'" }
+        }
+        out.push(Listener {
+            name,
+            bind,
+            tls: tls_on,
+            cert_pem_path,
+            key_pem_path,
+            single_connect,
+            allow_unencrypted,
+        })
+    }
+    out
+}
+
+priv fn parse_clients(doc: toml.Value) -> Vec<NasClient> needs { std.sys.Env } fails { Error } {
+    let .Some(items) = doc.get_array("client") else { return [] }
+    let out: Vec<NasClient> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let t: toml.Value = items[i]
+        let name: str = t.get_str("name") ?? "client-${i}"
+        let cidrs: Vec<Cidr> = parse_cidrs_field(t, "cidrs")?
+        if cidrs.is_empty() {
+            fail .Config { detail: "client '${name}' must specify at least one CIDR in 'cidrs'" }
+        }
+        let raw_secret: str = t.get_str("secret") ?? ""
+        let secret: str = expand_env_vars(raw_secret)?
+        out.push(NasClient {
+            name,
+            cidrs,
+            secret,
+            single_connect: t.get_bool("single_connect"),
+            welcome_banner: t.get_str("welcome_banner") ?? "",
+            reject_banner: t.get_str("reject_banner") ?? "",
+        })
+    }
+    out
+}
+
+priv fn parse_ldap(doc: toml.Value) -> Option<LdapConfig> needs { std.sys.Env } fails { Error } {
+    let .Some(t) = doc.get_table("ldap") else { return .None }
+    let urls: Vec<str> = get_str_vec(t, "urls")?
+    if urls.is_empty() {
+        fail .Config { detail: "[ldap] requires at least one URL in 'urls'" }
+    }
+    for i in 0..urls.len() {
+        let _ = net.ldap.parse_url(urls[i]) catch { e => fail .Ldap(e) }
+    }
+    let mode_str: str = ascii_lower_str(t.get_str("tls_mode") ?? "starttls")
+    let tls_mode: net.ldap.TlsMode = if mode_str == "plain" {
+        .Plain
+    } else if mode_str == "starttls" {
+        .StartTls
+    } else if mode_str == "ldaps" || mode_str == "tls" {
+        .Ldaps
+    } else {
+        fail .Config { detail: "unknown ldap.tls_mode '${mode_str}' (expected plain, starttls, or ldaps)" }
+    }
+    let timeout_ms: u32 = match t.get_int("timeout_ms") {
+        .Some(v) => parse_u32_pos(v, "ldap.timeout_ms")?,
+        .None => 5000u32,
+    }
+    let cache_ttl_secs: u64 = match t.get_int("cache_ttl_secs") {
+        .Some(v) => {
+            if v < 0i64 { fail .Config { detail: "ldap.cache_ttl_secs must be >= 0" } }
+            v.to_u64()
+        },
+        .None => DEFAULT_GROUP_CACHE_TTL_SECS,
+    }
+    let bind_dn: str = expand_env_vars(t.get_str("bind_dn") ?? "")?
+    let bind_password: str = expand_env_vars(t.get_str("bind_password") ?? "")?
+    let .Some(base_dn) = t.get_str("base_dn") else {
+        fail .Config { detail: "[ldap] requires 'base_dn'" }
+    }
+    let group_map: Vec<GroupMapping> = []
+    if t.get_array("group_map") is .Some(gitems) {
+        for i in 0..gitems.len() {
+            let gm: toml.Value = gitems[i]
+            let .Some(lg) = gm.get_str("ldap") else {
+                fail .Config { detail: "ldap.group_map[${i}] missing 'ldap'" }
+            }
+            let .Some(pg) = gm.get_str("group") else {
+                fail .Config { detail: "ldap.group_map[${i}] missing 'group'" }
+            }
+            group_map.push(GroupMapping { ldap_group: lg, policy_group: pg })
+        }
+    }
+    .Some(LdapConfig {
+        urls,
+        tls_mode,
+        ca_pem_path: t.get_str("ca_pem"),
+        timeout_ms,
+        bind_dn,
+        bind_password,
+        base_dn,
+        user_filter: t.get_str("user_filter") ?? "(uid={user})",
+        group_attr: t.get_str("group_attr") ?? "memberOf",
+        ad_nested_groups: t.get_bool("ad_nested_groups") ?? false,
+        group_base_dn: t.get_str("group_base_dn"),
+        group_filter: t.get_str("group_filter"),
+        group_map,
+        default_groups: get_str_vec(t, "default_groups")?,
+        check_ad_uac: t.get_bool("check_ad_uac") ?? true,
+        allow_password_change: t.get_bool("allow_password_change") ?? false,
+        cache_ttl_secs,
+    })
+}
+
+priv fn parse_groups(doc: toml.Value) -> Vec<PolicyGroup> needs { std.sys.Env } fails { Error } {
+    let .Some(items) = doc.get_array("group") else { return [] }
+    let out: Vec<PolicyGroup> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let t: toml.Value = items[i]
+        let .Some(name) = t.get_str("name") else {
+            fail .Config { detail: "group[${i}] is missing 'name'" }
+        }
+        let priv_lvl: Option<u8> = match t.get_int("priv_lvl") {
+            .Some(v) => .Some(parse_u8_range(v, 15i64, "group.${name}.priv_lvl")?),
+            .None => .None,
+        }
+        let enable_password: Option<PasswordSpec> = match t.get_str("enable_password") {
+            .Some(raw) => .Some(parse_password_spec(expand_env_vars(raw)?)?),
+            .None => .None,
+        }
+        let services: Vec<ServiceRule> = []
+        if t.get_array("service") is .Some(sitems) {
+            for j in 0..sitems.len() {
+                let st: toml.Value = sitems[j]
+                let .Some(svc_name) = st.get_str("name") else {
+                    fail .Config { detail: "group '${name}' service[${j}] missing 'name'" }
+                }
+                services.push(ServiceRule {
+                    service: svc_name,
+                    protocol: st.get_str("protocol"),
+                    default_permit: st.get_bool("default_permit") ?? true,
+                    set_attrs: parse_av_list(st, "set")?,
+                })
+            }
+        }
+        let cmd_rules: Vec<CmdRule> = []
+        if t.get_array("cmd") is .Some(citems) {
+            for j in 0..citems.len() {
+                let ct: toml.Value = citems[j]
+                let .Some(pat) = ct.get_str("cmd") else {
+                    fail .Config { detail: "group '${name}' cmd[${j}] missing 'cmd' regex" }
+                }
+                let act_str: str = ascii_lower_str(ct.get_str("action") ?? "permit")
+                let action: RuleAction = if act_str == "permit" || act_str == "allow" {
+                    .Permit
+                } else if act_str == "deny" || act_str == "reject" {
+                    .Deny
+                } else {
+                    fail .Config { detail: "group '${name}' cmd[${j}] invalid action '${act_str}'" }
+                }
+                cmd_rules.push(CmdRule {
+                    cmd_pattern: pat,
+                    arg_patterns: get_str_vec(ct, "args")?,
+                    action,
+                    message: ct.get_str("message") ?? "",
+                    add_attrs: parse_av_list(ct, "add")?,
+                })
+            }
+        }
+        let time_window: Option<TimeWindow> = match t.get_table("time_window") {
+            .Some(tw) => .Some(parse_time_window(tw)?),
+            .None => .None,
+        }
+        out.push(PolicyGroup {
+            name,
+            parent_groups: get_str_vec(t, "parents")?,
+            priv_lvl,
+            enable_password,
+            services,
+            cmd_rules,
+            default_cmd_permit: t.get_bool("default_cmd_permit") ?? false,
+            allowed_clients: get_str_vec(t, "allowed_clients")?,
+            allowed_rem_cidrs: parse_cidrs_field(t, "allowed_rem_cidrs")?,
+            time_window,
+        })
+    }
+    out
+}
+
+priv fn parse_users(doc: toml.Value) -> Vec<LocalUser> needs { std.sys.Env } fails { Error } {
+    let .Some(items) = doc.get_array("user") else { return [] }
+    let out: Vec<LocalUser> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let t: toml.Value = items[i]
+        let .Some(username) = t.get_str("username") else {
+            fail .Config { detail: "user[${i}] is missing 'username'" }
+        }
+        let pw_raw: str = expand_env_vars(t.get_str("password") ?? "deny")?
+        let password: PasswordSpec = parse_password_spec(pw_raw)?
+        let enable_password: Option<PasswordSpec> = match t.get_str("enable_password") {
+            .Some(raw) => .Some(parse_password_spec(expand_env_vars(raw)?)?),
+            .None => .None,
+        }
+        let priv_lvl: Option<u8> = match t.get_int("priv_lvl") {
+            .Some(v) => .Some(parse_u8_range(v, 15i64, "user.${username}.priv_lvl")?),
+            .None => .None,
+        }
+        out.push(LocalUser {
+            username,
+            password,
+            enable_password,
+            groups: get_str_vec(t, "groups")?,
+            priv_lvl,
+            disabled: t.get_bool("disabled") ?? false,
+            expires_unix: t.get_int("expires_unix"),
+            source_cidrs: parse_cidrs_field(t, "source_cidrs")?,
+            default_service_permit: t.get_bool("default_service_permit") ?? false,
+        })
+    }
+    out
+}
+
+priv fn parse_accounting(doc: toml.Value) -> AccountingConfig fails { Error } {
+    let .Some(t) = doc.get_table("accounting") else { return AccountingConfig {} }
+    let syslog_addr: Option<std.sys.SocketAddr> = .None
+    let syslog_transport: SyslogTransport = .Udp
+    if t.get_str("syslog") is .Some(raw) {
+        if starts_with_bytes(raw, "udp://") {
+            syslog_transport = .Udp
+            syslog_addr = .Some(parse_socket_addr(raw[6..raw.len()].clone())?)
+        } else if starts_with_bytes(raw, "tcp://") {
+            syslog_transport = .TcpOctet
+            syslog_addr = .Some(parse_socket_addr(raw[6..raw.len()].clone())?)
+        } else if starts_with_bytes(raw, "tcp-newline://") {
+            syslog_transport = .TcpNewline
+            syslog_addr = .Some(parse_socket_addr(raw[14..raw.len()].clone())?)
+        } else {
+            fail .Config { detail: "accounting.syslog must start with udp://, tcp://, or tcp-newline://" }
+        }
+    }
+    let fac_str: str = t.get_str("syslog_facility") ?? "local6"
+    let syslog_facility: net.syslog.Facility = net.syslog.Facility.parse(fac_str) catch {
+        e => fail .Syslog(e)
+    }
+    AccountingConfig {
+        jsonl_path: t.get_str("jsonl"),
+        syslog_addr,
+        syslog_transport,
+        syslog_facility,
+        app_name: t.get_str("app_name") ?? "blood-acs",
+        hostname: t.get_str("hostname") ?? "localhost",
+        log_authen: t.get_bool("log_authen") ?? true,
+        log_author: t.get_bool("log_author") ?? true,
+        log_acct: t.get_bool("log_acct") ?? true,
+    }
+}
+
+priv fn parse_limits(doc: toml.Value) -> Limits fails { Error } {
+    let .Some(t) = doc.get_table("limits") else { return Limits {} }
+    let d: Limits = Limits {}
+    Limits {
+        max_connections: match t.get_int("max_connections") {
+            .Some(v) => parse_u64_pos(v, "limits.max_connections")?,
+            .None => d.max_connections,
+        },
+        max_sessions_per_conn: match t.get_int("max_sessions_per_conn") {
+            .Some(v) => parse_u64_pos(v, "limits.max_sessions_per_conn")?,
+            .None => d.max_sessions_per_conn,
+        },
+        idle_timeout_ms: match t.get_int("idle_timeout_ms") {
+            .Some(v) => parse_u32_pos(v, "limits.idle_timeout_ms")?,
+            .None => d.idle_timeout_ms,
+        },
+        read_timeout_ms: match t.get_int("read_timeout_ms") {
+            .Some(v) => parse_u32_pos(v, "limits.read_timeout_ms")?,
+            .None => d.read_timeout_ms,
+        },
+        write_timeout_ms: match t.get_int("write_timeout_ms") {
+            .Some(v) => parse_u32_pos(v, "limits.write_timeout_ms")?,
+            .None => d.write_timeout_ms,
+        },
+        auth_fail_delay_ms: match t.get_int("auth_fail_delay_ms") {
+            .Some(v) => parse_u32_pos(v, "limits.auth_fail_delay_ms")?,
+            .None => d.auth_fail_delay_ms,
+        },
+        max_auth_attempts: match t.get_int("max_auth_attempts") {
+            .Some(v) => parse_u8_range(v, 20i64, "limits.max_auth_attempts")?,
+            .None => d.max_auth_attempts,
+        },
+        max_buffer_len: match t.get_int("max_buffer_len") {
+            .Some(v) => parse_u64_pos(v, "limits.max_buffer_len")?,
+            .None => d.max_buffer_len,
+        },
+    }
+}
+
+priv fn find_group_index(groups: [PolicyGroup], name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_group_cycle(
+    groups: [PolicyGroup],
+    idx: u64,
+    mut color: Vec<u8>,
+) fails { Error } {
+    color[idx] = 1u8
+    let parents: Vec<str> = groups[idx].parent_groups
+    for i in 0..parents.len() {
+        let .Some(pidx) = find_group_index(groups, parents[i]) else {
+            fail .Config { detail: "group '${groups[idx].name}' references unknown parent '${parents[i]}'" }
+        }
+        if color[pidx] == 1u8 {
+            fail .Config { detail: "cyclic group inheritance involving '${groups[idx].name}' -> '${parents[i]}'" }
+        }
+        if color[pidx] == 0u8 {
+            check_group_cycle(groups, pidx, mut color)?
+        }
+    }
+    color[idx] = 2u8
+}
+
+/// Validates cross-references, regex compilation, secrets, and group inheritance DAG on `config`.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.listeners.is_empty() {
+        fail .Config { detail: "configuration must define at least one [[listener]]" }
+    }
+    if config.clients.is_empty() {
+        fail .Config { detail: "configuration must define at least one [[client]]" }
+    }
+    let has_non_tls_encrypted: bool = false
+    for i in 0..config.listeners.len() {
+        let l: Listener = config.listeners[i]
+        if !l.tls && !l.allow_unencrypted {
+            has_non_tls_encrypted = true
+        }
+    }
+    if has_non_tls_encrypted {
+        for i in 0..config.clients.len() {
+            if config.clients[i].secret.is_empty() {
+                fail .Config {
+                    detail: "client '${config.clients[i].name}' requires a non-empty 'secret' for non-TLS listeners",
+                }
+            }
+        }
+    }
+
+    // Check duplicate group names and compile every command/arg regex eagerly.
+    for i in 0..config.groups.len() {
+        let g: PolicyGroup = config.groups[i]
+        for j in (i + 1u64)..config.groups.len() {
+            if config.groups[j].name == g.name {
+                fail .Config { detail: "duplicate group name '${g.name}'" }
+            }
+        }
+        for k in 0..g.cmd_rules.len() {
+            let r: CmdRule = g.cmd_rules[k]
+            let _ = regex.Matcher.compile(r.cmd_pattern, regex.CompileOptions {}) catch {
+                e => fail .Regex { pattern: r.cmd_pattern.clone(), detail: std.text.show(e) }
+            }
+            for a in 0..r.arg_patterns.len() {
+                let _ = regex.Matcher.compile(r.arg_patterns[a], regex.CompileOptions {}) catch {
+                    e => fail .Regex { pattern: r.arg_patterns[a].clone(), detail: std.text.show(e) }
+                }
+            }
+        }
+    }
+
+    // Validate group inheritance graph is acyclic and all parent names exist.
+    let color: Vec<u8> = Vec.filled(config.groups.len(), 0u8)
+    for i in 0..config.groups.len() {
+        if color[i] == 0u8 {
+            check_group_cycle(config.groups.view_of(), i, mut color)?
+        }
+    }
+
+    // Validate local user group references and LDAP dependency.
+    for i in 0..config.users.len() {
+        let u: LocalUser = config.users[i]
+        for j in (i + 1u64)..config.users.len() {
+            if config.users[j].username == u.username {
+                fail .Config { detail: "duplicate local user '${u.username}'" }
+            }
+        }
+        if u.password is .Ldap && config.ldap is .None {
+            fail .Config { detail: "user '${u.username}' uses password = 'ldap' but [ldap] is not configured" }
+        }
+        for k in 0..u.groups.len() {
+            if find_group_index(config.groups.view_of(), u.groups[k]) is .None {
+                fail .Config { detail: "user '${u.username}' references unknown group '${u.groups[k]}'" }
+            }
+        }
+    }
+
+    // Validate LDAP group mappings and default groups exist.
+    if config.ldap is .Some(lcfg) {
+        for i in 0..lcfg.group_map.len() {
+            let pg: str = lcfg.group_map[i].policy_group
+            if find_group_index(config.groups.view_of(), pg) is .None {
+                fail .Config { detail: "ldap.group_map references unknown policy group '${pg}'" }
+            }
+        }
+        for i in 0..lcfg.default_groups.len() {
+            let pg: str = lcfg.default_groups[i]
+            if find_group_index(config.groups.view_of(), pg) is .None {
+                fail .Config { detail: "ldap.default_groups references unknown policy group '${pg}'" }
+            }
+        }
+    }
+}
+
+/// Parses and validates a TACACS+ server TOML document from `text`.
+pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { Error } {
+    let doc: toml.Value = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail .Toml { line, col, detail: msg }
+    }
+    let cfg: Config = Config {
+        listeners: parse_listeners(doc)?,
+        clients: parse_clients(doc)?,
+        users: parse_users(doc)?,
+        groups: parse_groups(doc)?,
+        ldap: parse_ldap(doc)?,
+        accounting: parse_accounting(doc)?,
+        limits: parse_limits(doc)?,
+        welcome_banner: doc.get_str("welcome_banner") ?? "",
+        reject_banner: doc.get_str("reject_banner") ?? "Authentication failed.",
+    }
+    validate_config(cfg)?
+    cfg
+}
+
+/// Reads, parses, and validates a TACACS+ server TOML configuration file from disk.
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail .Config { detail: "config file '${path}' is not valid UTF-8" },
+        e => fail .Io(e),
+    }
+    parse_config(text)?
+}

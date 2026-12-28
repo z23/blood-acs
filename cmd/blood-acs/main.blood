@@ -1,0 +1,168 @@
+/// CLI daemon entrypoint for `blood-acs` (clean-room AAA / Access Control Server in Blood).
+namespace blood_acs
+
+priv const EXIT_OK: u8 = 0
+priv const EXIT_ERR: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+
+priv fn render_help() -> str {
+    "blood-acs ${acs.SERVER_VERSION} — Clean-room Access Control Server (TACACS+ RFC 8907 / RFC 9887 + LDAPv3/AD)
+
+USAGE:
+  blood-acs --config <path>              Start the AAA server (SIGHUP reloads config)
+  blood-acs --config <path> --check      Validate TOML config, regexes, CIDRs, hashes, and TLS PEMs
+  blood-acs --hash-password <pw> [--algo argon2id|pbkdf2]
+                                         Generate a PHC password hash for [[user]] / [[group]]
+  blood-acs --version                    Print version
+  blood-acs --help                       Show this help
+
+OPTIONS:
+  -c, --config <path>        Path to TOML configuration file
+  -t, --check, --validate    Validate configuration and exit without binding sockets
+      --hash-password <pw>   Hash a password using Argon2id (default) or PBKDF2-HMAC-SHA256
+      --algo <name>          Hash algorithm for --hash-password: argon2id (default) | pbkdf2
+  -v, --version              Print version
+  -h, --help                 Show this help
+"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Testable CLI runner returning the process exit code.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    acs.PeerLookup, acs.Directory, acs.AuditSink
+} {
+    let config_path: Option<str> = .None
+    let check_only: bool = false
+    let hash_pw: Option<str> = .None
+    let algo: str = "argon2id"
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            write_stdout(render_help())
+            return EXIT_OK
+        }
+        if arg == "-v" || arg == "--version" {
+            write_stdout("blood-acs ${acs.SERVER_VERSION}\n")
+            return EXIT_OK
+        }
+        if arg == "-t" || arg == "--check" || arg == "--validate" {
+            check_only = true
+            i += 1u64
+            continue
+        }
+        if arg == "-c" || arg == "--config" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("blood-acs: --config requires a file path")
+                return EXIT_USAGE
+            }
+            config_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg == "--hash-password" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("blood-acs: --hash-password requires a password argument")
+                return EXIT_USAGE
+            }
+            hash_pw = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if arg == "--algo" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("blood-acs: --algo requires argon2id or pbkdf2")
+                return EXIT_USAGE
+            }
+            algo = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        std.sys.Stdio.eprintln("blood-acs: unknown option '${arg}' (try --help)")
+        return EXIT_USAGE
+    }
+
+    if hash_pw is .Some(pw) {
+        let out_res = if algo == "argon2id" {
+            try acs.hash_argon2id_default(pw)
+        } else if algo == "pbkdf2" || algo == "pbkdf2-sha256" {
+            try acs.hash_pbkdf2_sha256_default(pw)
+        } else {
+            std.sys.Stdio.eprintln("blood-acs: unknown --algo '${algo}' (expected argon2id or pbkdf2)")
+            return EXIT_USAGE
+        }
+        match out_res {
+            .Ok(phc) => {
+                write_stdout("${phc}\n")
+                return EXIT_OK
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-acs: password hash failed: ${std.text.show(e)}")
+                return EXIT_ERR
+            },
+        }
+    }
+
+    let .Some(path) = config_path else {
+        std.sys.Stdio.eprintln("blood-acs: missing required --config <path> (try --help)")
+        return EXIT_USAGE
+    }
+
+    let cfg: acs.Config = match try acs.load_config_file(path) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-acs: invalid config '${path}': ${std.text.show(e)}")
+            return EXIT_ERR
+        },
+    }
+
+    if check_only {
+        for j in 0..cfg.listeners.len() {
+            let l: acs.Listener = cfg.listeners[j]
+            if l.tls {
+                match try acs.load_tls_server_from_pem(l.cert_pem_path, l.key_pem_path) {
+                    .Ok(ts) => ts.close(),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("blood-acs: TLS cert/key check failed for listener '${l.name}': ${std.text.show(e)}")
+                        return EXIT_ERR
+                    },
+                }
+            }
+        }
+        write_stdout("ok: config '${path}' valid (${cfg.listeners.len()} listener(s), ${cfg.clients.len()} client group(s), ${cfg.groups.len()} group(s), ${cfg.users.len()} local user(s))\n")
+        return EXIT_OK
+    }
+
+    match try acs.run_daemon(cfg, .Some(path)) {
+        .Ok(_) => EXIT_OK,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-acs: server error: ${std.text.show(e)}")
+            EXIT_ERR
+        },
+    }
+}
+
+/// Process entrypoint for the `blood-acs` daemon binary.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        acs.PeerLookup.Live,
+        acs.Directory.Live,
+        acs.AuditSink.Live,
+    } {
+        run_cli(std.os.args())
+    }
+}

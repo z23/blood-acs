@@ -1,0 +1,735 @@
+/// Authentication & directory backend (`namespace acs`):
+/// - Local users (Argon2id, PBKDF2-HMAC-SHA256, salted SHA-256, cleartext for CHAP/MS-CHAPv1/v2)
+/// - Native RFC 4511/4515/3062/MS-ADTS LDAPv3 / Active Directory integration via `net.ldap`
+///   (service bind -> injection-safe user search -> user bind -> AD sub-code diagnostics ->
+///    memberOf / AD nested `LDAP_MATCHING_RULE_IN_CHAIN` / POSIX groups -> password modify)
+/// - Bounded TTL `GroupCache` for fast per-command RFC 8907 authorization without DC storms
+/// - Mockable `Directory` service (`Directory.Live`, `Directory.None`) for offline testing
+namespace acs
+
+/// Outcome of an authentication or password-change operation.
+@derive(std.Eq, std.Show)
+pub enum AuthOutcome {
+    Pass { identity: AuthIdentity, message: str = "" },
+    Fail { reason: str, message: str = "" },
+    Error { detail: str },
+}
+
+/// Bounded in-memory TTL cache for LDAP user identity & group resolution.
+pub struct GroupCacheEntry {
+    pub username: str,
+    pub identity: AuthIdentity,
+    pub expires_unix: i64,
+}
+
+pub struct GroupCache {
+    priv entries: Vec<GroupCacheEntry>,
+    priv max_entries: u64,
+}
+
+pub fn GroupCache.new() -> GroupCache {
+    GroupCache { entries: [], max_entries: 1024u64 }
+}
+
+pub fn GroupCache.with_capacity(max_entries: u64) -> GroupCache {
+    GroupCache { entries: [], max_entries }
+}
+
+pub fn GroupCache.get(cache: GroupCache, username: str, now_unix: i64) -> Option<AuthIdentity> {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].username == username {
+            if now_unix < cache.entries[i].expires_unix {
+                return .Some(cache.entries[i].identity.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn GroupCache.put(mut cache: GroupCache, identity: AuthIdentity, expires_unix: i64) {
+    if cache.max_entries == 0u64 { return }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].username == identity.username {
+            cache.entries[i] = GroupCacheEntry {
+                username: identity.username.clone(),
+                identity: identity.clone(),
+                expires_unix,
+            }
+            return
+        }
+    }
+    if cache.entries.len() >= cache.max_entries {
+        match try cache.entries.remove(0u64) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    cache.entries.push(GroupCacheEntry {
+        username: identity.username.clone(),
+        identity: identity.clone(),
+        expires_unix,
+    })
+}
+
+pub fn GroupCache.invalidate(mut cache: GroupCache, username: str) {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].username == username {
+            match try cache.entries.remove(i) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            return
+        }
+    }
+}
+
+pub fn GroupCache.clear(mut cache: GroupCache) {
+    cache.entries.clear()
+}
+
+/// Pluggable directory backend service (defaulting to live `net.ldap` or offline mock in tests).
+pub shareable service Directory {
+    fn authenticate(ldap: LdapConfig, username: str, password: str) -> AuthOutcome fails { Error }
+    fn lookup_user(ldap: LdapConfig, username: str) -> Option<AuthIdentity> fails { Error }
+    fn change_password(ldap: LdapConfig, username: str, old_pw: str, new_pw: str) -> AuthOutcome fails { Error }
+}
+
+/// Disabled directory layer for pure local-only deployments and unit tests.
+pub layer Directory.Disabled: Directory {
+    fn authenticate(_ldap: LdapConfig, _username: str, _password: str) -> AuthOutcome fails { Error } {
+        .Error { detail: "LDAP directory backend disabled" }
+    }
+
+    fn lookup_user(_ldap: LdapConfig, _username: str) -> Option<AuthIdentity> fails { Error } {
+        .None
+    }
+
+    fn change_password(_ldap: LdapConfig, _username: str, _old_pw: str, _new_pw: str) -> AuthOutcome fails { Error } {
+        .Fail { reason: "password change unavailable", message: "Password change not enabled." }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LDAP helpers (shared by Directory.Live and unit tests)
+// ---------------------------------------------------------------------------
+
+/// Replaces `{user}` (and `{dn}` when given) in an LDAP filter template with RFC 4515 escaped values
+/// so hostile usernames cannot perform LDAP filter injection.
+pub fn render_ldap_filter(template: str, user: str, dn: str) -> str {
+    let esc_user: str = net.ldap.escape_filter_value(user)
+    let esc_dn: str = net.ldap.escape_filter_value(dn)
+    let b: [u8] = template
+    let n: u64 = b.len()
+    let out: str = ""
+    let i: u64 = 0
+    let lit: u64 = 0
+    while i < n {
+        if b[i] == 0x7bu8 {
+            if i + 6u64 <= n && std.bytes.eq(b[i..(i + 6u64)], b"{user}") {
+                if i > lit { out.push(template[lit..i]) }
+                out.push(esc_user)
+                i += 6u64
+                lit = i
+                continue
+            }
+            if i + 4u64 <= n && std.bytes.eq(b[i..(i + 4u64)], b"{dn}") {
+                if i > lit { out.push(template[lit..i]) }
+                out.push(esc_dn)
+                i += 4u64
+                lit = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if lit < n { out.push(template[lit..n]) }
+    out
+}
+
+/// Maps raw LDAP group DNs / names (`memberOf` or group `cn` values) to TACACS+ policy group names
+/// via `ldap.group_map` (case-insensitive match on either full DN or extracted CN), appending
+/// `ldap.default_groups` without duplicates.
+pub fn map_ldap_groups(ldap: LdapConfig, raw_groups: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..raw_groups.len() {
+        let raw_low: str = ascii_lower_str(raw_groups[i])
+        let cn_low: str = match net.ldap.extract_group_cn(raw_groups[i]) {
+            .Some(cn) => ascii_lower_str(cn),
+            .None => raw_low.clone(),
+        }
+        for j in 0..ldap.group_map.len() {
+            let pat_low: str = ascii_lower_str(ldap.group_map[j].ldap_group)
+            if pat_low == raw_low || pat_low == cn_low {
+                let pg: str = ldap.group_map[j].policy_group
+                if !vec_contains_str(out.view_of(), pg) {
+                    out.push(pg.clone())
+                }
+            }
+        }
+    }
+    for i in 0..ldap.default_groups.len() {
+        let dg: str = ldap.default_groups[i]
+        if !vec_contains_str(out.view_of(), dg) {
+            out.push(dg.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 10u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] < 0x30u8 || b[i] > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b[i] - 0x30u8).to_u64()
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_i64_decimal(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 19u64 { return .None }
+    let acc: i64 = 0i64
+    for i in 0..b.len() {
+        if b[i] < 0x30u8 || b[i] > 0x39u8 { return .None }
+        acc = acc * 10i64 + (b[i] - 0x30u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn build_ldap_targets(ldap: LdapConfig) -> Vec<net.ldap.ClientOptions> needs { std.sys.Fs, std.sys.Dns } fails { Error } {
+    let trust: net.ldap.TlsTrust = match ldap.ca_pem_path {
+        .Some(path) => {
+            let pem: str = std.sys.Fs.read_text(path) catch {
+                std.Malformed { .. } => fail .Config { detail: "LDAP CA PEM '${path}' is not valid UTF-8" },
+                e => fail .Io(e),
+            }
+            .CaPem { pem }
+        },
+        .None => .System,
+    }
+    let targets: Vec<net.ldap.ClientOptions> = []
+    for i in 0..ldap.urls.len() {
+        let u: net.ldap.Url = net.ldap.parse_url(ldap.urls[i]) catch { e => fail .Ldap(e) }
+        if u.scheme is .Ldapi {
+            fail .Unsupported { detail: "ldapi:// Unix sockets are not supported for LDAP targets" }
+        }
+        let mode: net.ldap.TlsMode = if u.scheme is .Ldaps { .Ldaps } else { ldap.tls_mode }
+        match try std.sys.IpAddr.parse_bytes(u.host) {
+            .Ok(ip) => targets.push(net.ldap.ClientOptions {
+                server: std.sys.SocketAddr.from_ip(ip, u.port),
+                server_name: u.host,
+                tls_mode: mode,
+                tls_trust: trust.clone(),
+                timeout_ms: ldap.timeout_ms,
+            }),
+            .Err(_) => {
+                let resolved: Vec<str> = std.sys.Dns.resolve(u.host) catch {
+                    e => fail .BadAddress { value: "DNS lookup failed for LDAP host '${u.host}': ${std.text.show(e)}" }
+                }
+                let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(resolved, u.port) catch {
+                    std.Malformed { .. } => fail .BadAddress { value: "invalid resolved IP for LDAP host '${u.host}'" }
+                }
+                if addrs.is_empty() {
+                    fail .BadAddress { value: "DNS returned no addresses for LDAP host '${u.host}'" }
+                }
+                for k in 0..addrs.len() {
+                    targets.push(net.ldap.ClientOptions {
+                        server: addrs[k],
+                        server_name: u.host.clone(),
+                        tls_mode: mode,
+                        tls_trust: trust.clone(),
+                        timeout_ms: ldap.timeout_ms,
+                    })
+                }
+            },
+        }
+    }
+    targets
+}
+
+priv fn ldap_connect_and_service_bind(
+    ldap: LdapConfig,
+) -> net.ldap.Client needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let targets: Vec<net.ldap.ClientOptions> = build_ldap_targets(ldap)?
+    let client: net.ldap.Client = net.ldap.Client.connect_any(targets.view_of()) catch {
+        e => fail .Ldap(e)
+    }
+    if !ldap.bind_dn.is_empty() {
+        let br: net.ldap.OpResult = match try client.simple_bind(ldap.bind_dn, ldap.bind_password) {
+            .Ok(r) => r,
+            .Err(e) => {
+                client.close()
+                fail .Ldap(e)
+            },
+        }
+        if !br.is_ok() {
+            client.unbind_and_close()
+            fail .AuthFailed { reason: "LDAP service bind failed: ${br.diagnostic}" }
+        }
+    }
+    move client
+}
+
+priv fn ldap_search_user_and_groups(
+    mut client: net.ldap.Client,
+    ldap: LdapConfig,
+    username: str,
+) -> Option<AuthIdentity> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let filt_str: str = render_ldap_filter(ldap.user_filter, username, "")
+    let filt: net.ldap.Filter = net.ldap.parse_filter(filt_str) catch { e => fail .Ldap(e) }
+    let attrs: Vec<str> = [ldap.group_attr.clone(), "userAccountControl", "accountExpires", "shadowExpire"]
+    let sr: net.ldap.SearchResponse = client.search(net.ldap.SearchRequest {
+        base_dn: ldap.base_dn.clone(),
+        scope: .WholeSubtree,
+        size_limit: 2,
+        filter: filt,
+        attributes: attrs,
+    }) catch { e => fail .Ldap(e) }
+    if !sr.result.is_ok() || sr.entries.len() != 1u64 {
+        return .None
+    }
+    let entry: net.ldap.SearchEntry = sr.entries[0]
+    let raw_groups: Vec<str> = entry.str_values(ldap.group_attr)
+
+    // Optional AD nested group membership via LDAP_MATCHING_RULE_IN_CHAIN (1.2.840.113556.1.4.1941).
+    if ldap.ad_nested_groups {
+        let gbase: str = match ldap.group_base_dn {
+            .Some(b) => b.clone(),
+            .None => ldap.base_dn.clone(),
+        }
+        let esc_dn: str = net.ldap.escape_filter_value(entry.dn)
+        let nfilt: net.ldap.Filter = net.ldap.parse_filter(
+            "(member:${net.ldap.OID_AD_MATCHING_RULE_IN_CHAIN}:=${esc_dn})",
+        ) catch { e => fail .Ldap(e) }
+        let gsr: net.ldap.SearchResponse = client.search_paged(
+            net.ldap.SearchRequest {
+                base_dn: gbase,
+                scope: .WholeSubtree,
+                filter: nfilt,
+                attributes: ["cn"],
+            },
+            200,
+            1000u64,
+        ) catch { e => fail .Ldap(e) }
+        if gsr.result.is_ok() {
+            for i in 0..gsr.entries.len() {
+                raw_groups.push(gsr.entries[i].dn.clone())
+                if gsr.entries[i].first_str("cn") is .Some(cn) {
+                    raw_groups.push(cn)
+                }
+            }
+        }
+    } else if ldap.group_filter is .Some(gft) {
+        let gbase: str = match ldap.group_base_dn {
+            .Some(b) => b.clone(),
+            .None => ldap.base_dn.clone(),
+        }
+        let gf_str: str = render_ldap_filter(gft, username, entry.dn)
+        let gf: net.ldap.Filter = net.ldap.parse_filter(gf_str) catch { e => fail .Ldap(e) }
+        let gsr: net.ldap.SearchResponse = client.search_paged(
+            net.ldap.SearchRequest {
+                base_dn: gbase,
+                scope: .WholeSubtree,
+                filter: gf,
+                attributes: ["cn"],
+            },
+            200,
+            1000u64,
+        ) catch { e => fail .Ldap(e) }
+        if gsr.result.is_ok() {
+            for i in 0..gsr.entries.len() {
+                raw_groups.push(gsr.entries[i].dn.clone())
+                if gsr.entries[i].first_str("cn") is .Some(cn) {
+                    raw_groups.push(cn)
+                }
+            }
+        }
+    }
+
+    let disabled: bool = false
+    if ldap.check_ad_uac {
+        if entry.first_str("userAccountControl") is .Some(uac_str) {
+            if parse_u32_decimal(uac_str) is .Some(uac) {
+                if net.ldap.ad_account_disabled(uac) || net.ldap.ad_account_locked(uac) {
+                    disabled = true
+                }
+            }
+        }
+    }
+    let expires_unix: Option<i64> = .None
+    if entry.first_str("accountExpires") is .Some(ae_str) {
+        match try net.ldap.parse_ad_filetime(ae_str) {
+            .Ok(.Some(ts)) => expires_unix = .Some(ts),
+            _ => (),
+        }
+    } else if entry.first_str("shadowExpire") is .Some(se_str) {
+        if parse_i64_decimal(se_str) is .Some(days) && days > 0i64 {
+            expires_unix = .Some(net.ldap.shadow_expire_to_unix(days))
+        }
+    }
+
+    .Some(AuthIdentity {
+        username: username.clone(),
+        groups: map_ldap_groups(ldap, raw_groups.view_of()),
+        backend: "ldap",
+        dn: entry.dn.clone(),
+        disabled,
+        expires_unix,
+    })
+}
+
+priv fn describe_ad_subcode(code: net.ldap.AdBindSubcode) -> str {
+    match code {
+        .UserNotFound => "user not found",
+        .InvalidCredentials => "invalid credentials",
+        .NotPermittedAtTime => "logon not permitted at this time",
+        .NotPermittedAtHost => "logon not permitted at this workstation",
+        .PasswordExpired => "password expired",
+        .AccountDisabled => "account disabled",
+        .AccountExpired => "account expired",
+        .MustResetPassword => "user must reset password",
+        .AccountLocked => "account locked out",
+    }
+}
+
+/// Live LDAPv3 / Active Directory implementation of [[Directory]] over `net.ldap`.
+pub layer Directory.Live: Directory needs {
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+} {
+    fn authenticate(ldap: LdapConfig, username: str, password: str) -> AuthOutcome fails { Error } {
+        if password.is_empty() {
+            return .Fail { reason: "empty password rejected (RFC 4513 unauthenticated bind)", message: "Authentication failed." }
+        }
+        let client: net.ldap.Client = ldap_connect_and_service_bind(ldap)?
+        defer client.unbind_and_close()
+
+        let id_opt: Option<AuthIdentity> = ldap_search_user_and_groups(mut client, ldap, username)?
+        let .Some(identity) = id_opt else {
+            return .Fail { reason: "LDAP user not found", message: "Authentication failed." }
+        }
+        if identity.disabled {
+            return .Fail { reason: "LDAP/AD account disabled or locked", message: "Account disabled." }
+        }
+
+        let br: net.ldap.OpResult = client.simple_bind(identity.dn, password) catch {
+            e => fail .Ldap(e)
+        }
+        if br.is_ok() {
+            return .Pass { identity }
+        }
+        match net.ldap.parse_ad_bind_subcode(br.diagnostic) {
+            .Some(sc) => {
+                let reason: str = describe_ad_subcode(sc)
+                .Fail { reason: "AD bind rejected: ${reason}", message: "Authentication failed (${reason})." }
+            },
+            .None => .Fail { reason: "LDAP bind failed: ${br.diagnostic}", message: "Authentication failed." },
+        }
+    }
+
+    fn lookup_user(ldap: LdapConfig, username: str) -> Option<AuthIdentity> fails { Error } {
+        let client: net.ldap.Client = ldap_connect_and_service_bind(ldap)?
+        defer client.unbind_and_close()
+        ldap_search_user_and_groups(mut client, ldap, username)?
+    }
+
+    fn change_password(ldap: LdapConfig, username: str, old_pw: str, new_pw: str) -> AuthOutcome fails { Error } {
+        if !ldap.allow_password_change {
+            return .Fail { reason: "LDAP password change disabled", message: "Password change is disabled." }
+        }
+        if old_pw.is_empty() || new_pw.is_empty() {
+            return .Fail { reason: "empty password", message: "Passwords cannot be empty." }
+        }
+        let client: net.ldap.Client = ldap_connect_and_service_bind(ldap)?
+        defer client.unbind_and_close()
+
+        let dse: net.ldap.RootDse = match try client.root_dse() {
+            .Ok(d) => d,
+            .Err(_) => net.ldap.RootDse {},
+        }
+        let id_opt: Option<AuthIdentity> = ldap_search_user_and_groups(mut client, ldap, username)?
+        let .Some(identity) = id_opt else {
+            return .Fail { reason: "LDAP user not found", message: "Password change failed." }
+        }
+
+        // Verify current credentials by binding as the user first.
+        let br: net.ldap.OpResult = client.simple_bind(identity.dn, old_pw) catch { e => fail .Ldap(e) }
+        if !br.is_ok() {
+            return .Fail { reason: "current password rejected", message: "Current password invalid." }
+        }
+
+        if dse.is_active_directory() {
+            let mr: net.ldap.OpResult = client.change_ad_password(identity.dn, old_pw, new_pw) catch {
+                e => fail .Ldap(e)
+            }
+            if mr.is_ok() {
+                .Pass { identity, message: "Password updated." }
+            } else {
+                .Fail { reason: "AD password change failed: ${mr.diagnostic}", message: "Password change rejected." }
+            }
+        } else {
+            let pm: net.ldap.PasswordModifyResponse = client.password_modify(net.ldap.PasswordModifyRequest {
+                user_identity: .Some(identity.dn.clone()),
+                old_password: .Some(old_pw.clone()),
+                new_password: .Some(new_pw.clone()),
+            }) catch { e => fail .Ldap(e) }
+            if pm.result.is_ok() {
+                .Pass { identity, message: "Password updated." }
+            } else {
+                .Fail { reason: "RFC 3062 password modify failed: ${pm.result.diagnostic}", message: "Password change rejected." }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level authentication & identity resolution
+// ---------------------------------------------------------------------------
+
+priv fn find_local_user(config: Config, username: str) -> Option<u64> {
+    for i in 0..config.users.len() {
+        if config.users[i].username == username { return .Some(i) }
+    }
+    .None
+}
+
+priv fn local_user_to_identity(u: LocalUser) -> AuthIdentity {
+    AuthIdentity {
+        username: u.username.clone(),
+        groups: u.groups.clone(),
+        backend: "local",
+        priv_lvl: u.priv_lvl,
+        disabled: u.disabled,
+        expires_unix: u.expires_unix,
+        source_cidrs: u.source_cidrs.clone(),
+        default_service_permit: u.default_service_permit,
+    }
+}
+
+priv fn merge_local_and_ldap_identity(local: LocalUser, ldap_id: AuthIdentity) -> AuthIdentity {
+    let groups: Vec<str> = local.groups.clone()
+    for i in 0..ldap_id.groups.len() {
+        if !vec_contains_str(groups.view_of(), ldap_id.groups[i]) {
+            groups.push(ldap_id.groups[i].clone())
+        }
+    }
+    AuthIdentity {
+        username: local.username.clone(),
+        groups,
+        backend: "ldap+local",
+        dn: ldap_id.dn.clone(),
+        priv_lvl: if local.priv_lvl is .Some(p) { .Some(p) } else { ldap_id.priv_lvl },
+        disabled: local.disabled || ldap_id.disabled,
+        expires_unix: if local.expires_unix is .Some(e) { .Some(e) } else { ldap_id.expires_unix },
+        source_cidrs: local.source_cidrs.clone(),
+        default_service_permit: local.default_service_permit || ldap_id.default_service_permit,
+    }
+}
+
+priv fn finalize_identity_check(
+    config: Config,
+    identity: AuthIdentity,
+    ctx: PolicyContext,
+    mut cache: GroupCache,
+) -> AuthOutcome {
+    let gidxs: Vec<u64> = resolve_effective_groups(config, identity.groups.view_of())
+    if check_access_constraints(config, identity, gidxs.view_of(), ctx) is .Some(reason) {
+        return .Fail { reason, message: config.reject_banner.clone() }
+    }
+    if config.ldap is .Some(lcfg) && lcfg.cache_ttl_secs > 0u64 && identity.backend != "local" {
+        cache.put(identity, ctx.now_unix + lcfg.cache_ttl_secs.to_i64())
+    }
+    .Pass { identity: identity.clone() }
+}
+
+/// Authenticates `username` + plaintext `password` (ASCII Login or PAP) against local users
+/// and/or the configured [[Directory]] LDAP backend.
+pub fn authenticate_password(
+    config: Config,
+    username: str,
+    password: str,
+    ctx: PolicyContext,
+    mut cache: GroupCache,
+) -> AuthOutcome needs { Directory } {
+    if username.is_empty() {
+        return .Fail { reason: "empty username", message: config.reject_banner.clone() }
+    }
+    if find_local_user(config, username) is .Some(uidx) {
+        let u: LocalUser = config.users[uidx]
+        if u.password is .Ldap {
+            let .Some(lcfg) = config.ldap else {
+                return .Error { detail: "user configured for LDAP but [ldap] is absent" }
+            }
+            let res: AuthOutcome = match try Directory.authenticate(lcfg, username, password) {
+                .Ok(o) => o,
+                .Err(e) => return .Error { detail: std.text.show(e) },
+            }
+            return match res {
+                .Pass { identity: ldap_id, .. } => {
+                    let merged: AuthIdentity = merge_local_and_ldap_identity(u, ldap_id)
+                    finalize_identity_check(config, merged, ctx, mut cache)
+                },
+                other => other,
+            }
+        }
+        let ok: bool = match try verify_password_spec(u.password, password) {
+            .Ok(v) => v,
+            .Err(e) => return .Error { detail: std.text.show(e) },
+        }
+        if !ok {
+            return .Fail { reason: "invalid local password", message: config.reject_banner.clone() }
+        }
+        return finalize_identity_check(config, local_user_to_identity(u), ctx, mut cache)
+    }
+
+    if config.ldap is .Some(lcfg) {
+        let res: AuthOutcome = match try Directory.authenticate(lcfg, username, password) {
+            .Ok(o) => o,
+            .Err(e) => return .Error { detail: std.text.show(e) },
+        }
+        return match res {
+            .Pass { identity, .. } => finalize_identity_check(config, identity, ctx, mut cache),
+            other => other,
+        }
+    }
+
+    .Fail { reason: "unknown user", message: config.reject_banner.clone() }
+}
+
+/// Authenticates CHAP, MS-CHAPv1, or MS-CHAPv2 single-round `AuthenStart.data` against a local
+/// user configured with `clear:<secret>`.
+pub fn authenticate_challenge_response(
+    config: Config,
+    authen_type: net.tacacs.AuthenType,
+    username: str,
+    data: [u8],
+    ctx: PolicyContext,
+    mut cache: GroupCache,
+) -> AuthOutcome {
+    let .Some(uidx) = find_local_user(config, username) else {
+        return .Fail { reason: "unknown user for challenge-response", message: config.reject_banner.clone() }
+    }
+    let u: LocalUser = config.users[uidx]
+    let .Clear { value: pw } = u.password else {
+        return .Fail {
+            reason: "CHAP/MS-CHAP requires a local clear: password",
+            message: config.reject_banner.clone(),
+        }
+    }
+    let ok: bool = match authen_type {
+        .Chap => net.tacacs.verify_chap_data(data, pw),
+        .MsChap => net.tacacs.verify_mschap_data(data, pw),
+        .MsChapV2 => net.tacacs.verify_mschap2_data(data, username, pw),
+        _ => false,
+    }
+    if !ok {
+        return .Fail { reason: "challenge-response verification failed", message: config.reject_banner.clone() }
+    }
+    finalize_identity_check(config, local_user_to_identity(u), ctx, mut cache)
+}
+
+/// Resolves an [[AuthIdentity]] for RFC 8907 Authorization (or Enable) using local users,
+/// the bounded TTL [[GroupCache]], and (on cache miss) `Directory.lookup_user`.
+pub fn resolve_identity(
+    config: Config,
+    username: str,
+    now_unix: i64,
+    mut cache: GroupCache,
+) -> Option<AuthIdentity> needs { Directory } {
+    if find_local_user(config, username) is .Some(uidx) {
+        let u: LocalUser = config.users[uidx]
+        if u.password is .Ldap {
+            if cache.get(username, now_unix) is .Some(cached) {
+                return .Some(cached)
+            }
+            if config.ldap is .Some(lcfg) {
+                if (try Directory.lookup_user(lcfg, username)) is .Ok(.Some(ldap_id)) {
+                    let merged: AuthIdentity = merge_local_and_ldap_identity(u, ldap_id)
+                    if lcfg.cache_ttl_secs > 0u64 {
+                        cache.put(merged, now_unix + lcfg.cache_ttl_secs.to_i64())
+                    }
+                    return .Some(merged)
+                }
+            }
+        }
+        return .Some(local_user_to_identity(u))
+    }
+
+    if cache.get(username, now_unix) is .Some(cached) {
+        return .Some(cached)
+    }
+    if config.ldap is .Some(lcfg) {
+        if (try Directory.lookup_user(lcfg, username)) is .Ok(.Some(ldap_id)) {
+            if lcfg.cache_ttl_secs > 0u64 {
+                cache.put(ldap_id, now_unix + lcfg.cache_ttl_secs.to_i64())
+            }
+            return .Some(ldap_id)
+        }
+    }
+    .None
+}
+
+/// Verifies a TACACS+ `Enable` (`AuthenService.Enable`) password against the user's
+/// `enable_password` (if configured) or their effective policy groups' `enable_password`.
+pub fn authenticate_enable(
+    config: Config,
+    username: str,
+    password: str,
+    ctx: PolicyContext,
+    mut cache: GroupCache,
+) -> AuthOutcome needs { Directory } {
+    let .Some(identity) = resolve_identity(config, username, ctx.now_unix, mut cache) else {
+        return .Fail { reason: "unknown user for enable", message: config.reject_banner.clone() }
+    }
+    let gidxs: Vec<u64> = resolve_effective_groups(config, identity.groups.view_of())
+    if check_access_constraints(config, identity, gidxs.view_of(), ctx) is .Some(reason) {
+        return .Fail { reason, message: config.reject_banner.clone() }
+    }
+
+    // Check local user enable_password first.
+    if find_local_user(config, username) is .Some(uidx) {
+        if config.users[uidx].enable_password is .Some(spec) {
+            let ok: bool = match try verify_password_spec(spec, password) {
+                .Ok(v) => v,
+                .Err(e) => return .Error { detail: std.text.show(e) },
+            }
+            if ok { return .Pass { identity } }
+            return .Fail { reason: "invalid user enable password", message: config.reject_banner.clone() }
+        }
+    }
+
+    // Fall back to first effective group declaring an enable_password.
+    for i in 0..gidxs.len() {
+        if config.groups[gidxs[i]].enable_password is .Some(spec) {
+            let ok: bool = match try verify_password_spec(spec, password) {
+                .Ok(v) => v,
+                .Err(e) => return .Error { detail: std.text.show(e) },
+            }
+            if ok { return .Pass { identity } }
+            return .Fail { reason: "invalid group enable password", message: config.reject_banner.clone() }
+        }
+    }
+
+    .Fail { reason: "no enable password configured", message: config.reject_banner.clone() }
+}
+
+/// Processes an RFC 8907 `AuthenAction.ChangePass` request via the configured LDAP directory.
+pub fn change_user_password(
+    config: Config,
+    username: str,
+    old_pw: str,
+    new_pw: str,
+    mut cache: GroupCache,
+) -> AuthOutcome needs { Directory } {
+    let .Some(lcfg) = config.ldap else {
+        return .Fail { reason: "password change requires [ldap]", message: "Password change not supported." }
+    }
+    cache.invalidate(username)
+    match try Directory.change_password(lcfg, username, old_pw, new_pw) {
+        .Ok(o) => o,
+        .Err(e) => .Error { detail: std.text.show(e) },
+    }
+}

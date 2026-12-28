@@ -1,0 +1,81 @@
+// Clean-room Access Control Server library (`acs`):
+// RFC 8907 (TACACS+) & RFC 9887 (TACACS+ over TLS 1.3), native LDAPv3/AD backend,
+// RBAC policy engine, Argon2id/PBKDF2 local auth, and JSONL + RFC 5424 Syslog audit.
+// Designed to host additional AAA protocols (e.g. RADIUS / RadSec) alongside TACACS+.
+//
+// Zero C files, zero `std.Unsafe`.
+//
+// Security note: Blood's `std.crypto` (Argon2id, PBKDF2, SHA-256, MD5) and
+// `pkg/tls` (TLS 1.3 for RFC 9887 TACACS+ over TLS and LDAPS/StartTLS) are
+// early pre-alpha and unaudited.
+Package {
+    name: "acs"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "net.tacacs"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/tacacs"
+            }
+            caps: [.Net, .Random]
+        }
+        Dep {
+            name: "net.ldap"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/ldap"
+            }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep {
+            name: "net.syslog"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/syslog"
+            }
+            caps: [.Net]
+        }
+        Dep {
+            name: "toml"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/toml"
+            }
+            caps: []
+        }
+        Dep {
+            name: "regex"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/regex"
+            }
+            caps: []
+        }
+        Dep {
+            name: "tls"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/tls"
+            }
+            caps: [.Fs]
+        }
+        Dep {
+            name: "tls.io"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/tls/io"
+            }
+            caps: [.Fs, .Net]
+        }
+    ]
+}

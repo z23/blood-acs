@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/*", "cmd/*"]
+    toolchain: "0.0.24"
+}

@@ -1,0 +1,18 @@
+/// CLI argument parsing, `--hash-password`, `--version`, and `--check` tests for `blood-acs`.
+namespace blood_acs
+
+test "cli supports --version, --help, --hash-password, and rejects bad flags" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        acs.PeerLookup.Loopback,
+        acs.Directory.Disabled,
+        acs.AuditSink.Null,
+    } {
+        assert run_cli(["--version"]) == 0u8
+        assert run_cli(["--help"]) == 0u8
+        assert run_cli(["--hash-password", "test-secret", "--algo", "pbkdf2"]) == 0u8
+        assert run_cli(["--unknown-flag"]) == 2u8
+        assert run_cli([]) == 2u8
+    }
+}

@@ -1,0 +1,156 @@
+# Example configuration for `blood-acs` — Clean-room Access Control Server
+# (TACACS+ RFC 8907 / RFC 9887 + LDAPv3/Active Directory)
+#
+# Validate before deploying:
+#   blood-acs --config examples/blood-acs.toml --check
+#
+# Generate Argon2id password hashes for local / break-glass accounts:
+#   blood-acs --hash-password 'my-strong-secret'
+#
+# Reload configuration live without dropping listeners:
+#   kill -HUP $(pidof blood-acs)
+
+welcome_banner = "Authorized network engineering access only."
+reject_banner = "Authentication failed."
+
+[limits]
+max_connections = 256
+max_sessions_per_conn = 64
+idle_timeout_ms = 300000
+read_timeout_ms = 30000
+write_timeout_ms = 15000
+auth_fail_delay_ms = 250
+max_auth_attempts = 3
+
+# Legacy RFC 8907 TACACS+ listener (port 49, MD5 body obfuscation)
+[[listener]]
+name = "tacacs-tcp"
+bind = "0.0.0.0:49"
+tls = false
+single_connect = true
+
+# Modern RFC 9887 TACACS+ over TLS 1.3 listener (port 300, no MD5 obfuscation)
+# [[listener]]
+# name = "tacacs-tls"
+# bind = "0.0.0.0:300"
+# tls = true
+# cert_pem = "/etc/blood-acs/server.crt"
+# key_pem = "/etc/blood-acs/server.key"
+# single_connect = true
+
+# Authorized NAS / router / switch client CIDRs (longest-prefix match)
+[[client]]
+name = "core-routers"
+cidrs = ["10.0.0.0/8", "198.51.100.0/24", "2001:db8:1::/48"]
+secret = "${ACS_CORE_SECRET}"
+single_connect = true
+
+[[client]]
+name = "lab-loopback"
+cidrs = ["127.0.0.1/32", "::1/128"]
+secret = "lab-dev-secret"
+single_connect = true
+
+# Optional Active Directory / OpenLDAP directory backend via `net.ldap`
+# (Supports both FQDNs via system DNS and IP literals, with multi-DC failover)
+# [ldap]
+# urls = ["ldaps://dc1.corp.example:636", "ldaps://dc2.corp.example:636"]
+# tls_mode = "ldaps"               # "plain" | "starttls" | "ldaps"
+# ca_pem = "/etc/blood-acs/corp-ca.pem"
+# timeout_ms = 5000
+# bind_dn = "cn=svc-acs,ou=ServiceAccounts,dc=corp,dc=example"
+# bind_password = "${LDAP_BIND_PASSWORD}"
+# base_dn = "dc=corp,dc=example"
+# user_filter = "(&(objectClass=user)(sAMAccountName={user}))"
+# group_attr = "memberOf"
+# ad_nested_groups = true          # Uses AD OID 1.2.840.113556.1.4.1941
+# check_ad_uac = true              # Rejects disabled / locked AD accounts
+# allow_password_change = false
+# cache_ttl_secs = 60
+# default_groups = ["readonly"]
+#
+# [[ldap.group_map]]
+# ldap = "NetOps-Admins"
+# group = "netops"
+#
+# [[ldap.group_map]]
+# ldap = "NOC-Operators"
+# group = "noc"
+
+# RBAC Policy Groups (supports inheritance via `parents`)
+[[group]]
+name = "readonly"
+priv_lvl = 1
+default_cmd_permit = false
+
+[[group.service]]
+name = "shell"
+default_permit = true
+set = ["priv-lvl=1", "timeout*15", "idletime*10"]
+
+[[group.cmd]]
+cmd = "^show$"
+args = ["^version$", "^clock$", "^ip route.*$", "^interfaces.*$", "^bgp summary.*$"]
+action = "permit"
+
+[[group.cmd]]
+cmd = "^ping$|^traceroute$"
+action = "permit"
+
+[[group]]
+name = "noc"
+parents = ["readonly"]
+priv_lvl = 7
+default_cmd_permit = false
+# Optional UTC access window:
+# time_window = { days = "mon-fri", start = "07:00", end = "19:00" }
+
+[[group.service]]
+name = "shell"
+default_permit = true
+set = ["priv-lvl=7", "timeout*30"]
+
+[[group.cmd]]
+cmd = "^clear$"
+args = ["^counters.*$", "^arp-cache.*$"]
+action = "permit"
+
+[[group]]
+name = "netops"
+parents = ["noc"]
+priv_lvl = 15
+default_cmd_permit = true
+
+[[group.service]]
+name = "shell"
+default_permit = true
+set = ["priv-lvl=15", "role=network-admin", "timeout*30"]
+
+[[group.service]]
+name = "junos-exec"
+default_permit = true
+set = ["local-user-name=netops-admin"]
+
+[[group.cmd]]
+cmd = "^reload$"
+action = "deny"
+message = "reload requires an approved change window"
+
+# Local break-glass admin account (always available even if LDAP/AD is unreachable)
+[[user]]
+username = "breakglass"
+# Replace with output of `blood-acs --hash-password '<secret>'`
+password = "clear:change-me-immediately"
+enable_password = "clear:change-me-enable"
+groups = ["netops"]
+source_cidrs = ["127.0.0.1/32", "192.0.2.0/24"]
+
+[accounting]
+jsonl = "/var/log/blood-acs/accounting.jsonl"
+# syslog = "udp://192.0.2.50:514"       # or "tcp://..." (RFC 6587) / "tcp-newline://..."
+syslog_facility = "local6"
+app_name = "blood-acs"
+hostname = "acs01.isp.example"
+log_authen = true
+log_author = true
+log_acct = true

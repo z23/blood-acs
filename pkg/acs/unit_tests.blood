@@ -1,0 +1,455 @@
+/// Unit, hostile-input, sans-I/O protocol, and property-based tests for `acs`.
+namespace acs
+
+test "cidr parsing, ipv4-mapped ipv6 canonicalization, and longest-prefix client matching" {
+    let c8: Cidr = parse_cidr("10.0.0.0/8")?
+    let c24: Cidr = parse_cidr("10.20.30.0/24")?
+    let c32: Cidr = parse_cidr("10.20.30.40")?
+    let v6: Cidr = parse_cidr("2001:db8:1::/48")?
+
+    let ip_match: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10u8, 20u8, 30u8, 40u8]))
+    let ip_mapped: std.sys.IpAddr = std.sys.IpAddr.parse_bytes("::ffff:10.20.30.40")?
+    assert c8.contains(ip_match) && c24.contains(ip_match) && c32.contains(ip_match)
+    assert c24.contains(ip_mapped) && c32.contains(ip_mapped)
+
+    let v6_in: std.sys.IpAddr = std.sys.IpAddr.parse_bytes("2001:db8:1:abcd::42")?
+    let v6_out: std.sys.IpAddr = std.sys.IpAddr.parse_bytes("2001:db8:2::1")?
+    assert v6.contains(v6_in) && !v6.contains(v6_out)
+
+    let clients: Vec<NasClient> = [
+        NasClient { name: "broad", cidrs: [c8], secret: "s1" },
+        NasClient { name: "site", cidrs: [c24], secret: "s2" },
+        NasClient { name: "host", cidrs: [c32], secret: "s3" },
+    ]
+    assert match_client_for_ip(clients.view_of(), ip_match) == .Some(2u64)
+    assert match_client_for_ip(clients.view_of(), .V4(std.sys.Ipv4Addr.from_octets([10u8, 20u8, 30u8, 99u8]))) == .Some(1u64)
+    assert match_client_for_ip(clients.view_of(), .V4(std.sys.Ipv4Addr.from_octets([10u8, 1u8, 2u8, 3u8]))) == .Some(0u64)
+    assert match_client_for_ip(clients.view_of(), .V4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]))) is .None
+
+    assert (try parse_cidr("")) is .Err(.BadCidr { .. })
+    assert (try parse_cidr("10.0.0.0/33")) is .Err(.BadCidr { .. })
+    assert (try parse_cidr("2001:db8::/129")) is .Err(.BadCidr { .. })
+    assert (try parse_cidr("not-an-ip/24")) is .Err(.BadCidr { .. })
+}
+
+test "password hashing: argon2id, pbkdf2-sha256, salted sha256, and dos-bound enforcement" {
+    let salt: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    // Use small cost in unit test for speed while verifying exact PHC format & verification.
+    let a2: str = hash_argon2id("hunter2", salt, 64u32, 1u32, 1u32)?
+    assert verify_argon2id("hunter2", a2)?
+    assert !verify_argon2id("wrong", a2)?
+    let a2_spec: PasswordSpec = parse_password_spec(a2)?
+    assert verify_password_spec(a2_spec, "hunter2")?
+    assert !verify_password_spec(a2_spec, "hunter3")?
+
+    let pb: str = hash_pbkdf2_sha256("s3cr3t", salt, 1000u32)?
+    assert verify_pbkdf2_sha256("s3cr3t", pb)?
+    assert !verify_pbkdf2_sha256("nope", pb)?
+    let pb_spec: PasswordSpec = parse_password_spec(pb)?
+    assert verify_password_spec(pb_spec, "s3cr3t")?
+
+    let s256: str = hash_sha256_salted("legacy-pw", salt)
+    assert verify_sha256_salted("legacy-pw", s256)?
+    assert !verify_sha256_salted("wrong", s256)?
+
+    assert parse_password_spec("ldap")? is .Ldap
+    assert parse_password_spec("deny")? is .Deny
+    assert !verify_password_spec(.Deny, "anything")?
+    assert verify_password_spec(parse_password_spec("clear:abc")?, "abc")?
+
+    // Reject DoS parameters and raw unprefixed passwords.
+    assert (try parse_password_spec("plaintext-without-prefix")) is .Err(.BadPasswordHash { .. })
+    assert (try verify_argon2id("x", "$$argon2id$$v=19$$m=99999999,t=1,p=1$$AQIDBAUGBwgJCgsMDQ4PEA$$AAAA")) is .Err(.BadPasswordHash { .. })
+    assert (try verify_pbkdf2_sha256("x", "$$pbkdf2-sha256$$i=99999999$$01020304$$01020304")) is .Err(.BadPasswordHash { .. })
+}
+
+test "toml config parsing, env expansion, and eager validation catches cycles and bad regexes" {
+    provide { std.sys.SystemEnv } {
+        let base_toml: str = "
+welcome_banner = 'ISP Core'
+[[listener]]
+name = 'tcp49'
+bind = '127.0.0.1:4949'
+[[client]]
+name = 'core'
+cidrs = ['127.0.0.1/32', '10.0.0.0/8']
+secret = 'top-secret'
+[[group]]
+name = 'ro'
+priv_lvl = 1
+default_cmd_permit = false
+time_window = { days = 'mon-fri', start = '08:00', end = '18:00' }
+[[group.service]]
+name = 'shell'
+set = ['priv-lvl=1', 'timeout*15']
+[[group.cmd]]
+cmd = '^show$'
+args = ['^version$', '^ip route.*$']
+action = 'permit'
+[[group]]
+name = 'admin'
+parents = ['ro']
+priv_lvl = 15
+default_cmd_permit = true
+[[group.service]]
+name = 'shell'
+set = ['priv-lvl=15', 'role=netops']
+[[group.cmd]]
+cmd = '^reload$'
+action = 'deny'
+message = 'use change window'
+[[user]]
+username = 'alice'
+password = 'clear:alice-pw'
+groups = ['admin']
+[accounting]
+syslog = 'udp://127.0.0.1:5140'
+syslog_facility = 'local6'
+"
+        let cfg: Config = parse_config(base_toml)?
+        assert cfg.listeners.len() == 1u64
+        assert cfg.clients.len() == 1u64 && cfg.clients[0].secret == "top-secret"
+        assert cfg.groups.len() == 2u64
+        assert cfg.users.len() == 1u64
+        assert cfg.accounting.syslog_addr is .Some(_)
+
+        // Cyclic group inheritance rejected eagerly.
+        let cyclic: str = "
+[[listener]]
+bind = '127.0.0.1:49'
+[[client]]
+name = 'c'
+cidrs = ['127.0.0.1/32']
+secret = 'k'
+[[group]]
+name = 'a'
+parents = ['b']
+[[group]]
+name = 'b'
+parents = ['a']
+"
+        assert (try parse_config(cyclic)) is .Err(.Config { .. })
+
+        // Invalid regex rejected eagerly.
+        let bad_re: str = "
+[[listener]]
+bind = '127.0.0.1:49'
+[[client]]
+name = 'c'
+cidrs = ['127.0.0.1/32']
+secret = 'k'
+[[group]]
+name = 'g'
+[[group.cmd]]
+cmd = '[unclosed'
+action = 'permit'
+"
+        assert (try parse_config(bad_re)) is .Err(.Regex { .. })
+
+        // Non-TLS listener with empty client secret rejected.
+        let no_secret: str = "
+[[listener]]
+bind = '127.0.0.1:49'
+[[client]]
+name = 'c'
+cidrs = ['127.0.0.1/32']
+secret = ''
+"
+        assert (try parse_config(no_secret)) is .Err(.Config { .. })
+
+        // TLS listener without cert/key rejected.
+        let no_tls_pem: str = "
+[[listener]]
+bind = '127.0.0.1:300'
+tls = true
+[[client]]
+name = 'c'
+cidrs = ['127.0.0.1/32']
+"
+        assert (try parse_config(no_tls_pem)) is .Err(.Config { .. })
+    }
+}
+
+test "rbac policy: group inheritance, service av-pair reconciliation, command regexes, and time windows" {
+    let cfg: Config = Config {
+        listeners: [Listener { bind: std.sys.SocketAddr.localhost(49u16) }],
+        clients: [NasClient { name: "pe-routers", cidrs: [parse_cidr("10.0.0.0/8")?], secret: "k" }],
+        groups: [
+            PolicyGroup {
+                name: "ro",
+                priv_lvl: .Some(1u8),
+                default_cmd_permit: false,
+                services: [ServiceRule {
+                    service: "shell",
+                    set_attrs: [
+                        net.tacacs.AvPair { key: "priv-lvl", value: "1", mandatory: true },
+                        net.tacacs.AvPair { key: "timeout", value: "15", mandatory: false },
+                    ],
+                }],
+                cmd_rules: [
+                    CmdRule { cmd_pattern: "^show$", arg_patterns: ["^version$", "^ip route.*$"], action: .Permit },
+                ],
+            },
+            PolicyGroup {
+                name: "netops",
+                parent_groups: ["ro"],
+                priv_lvl: .Some(15u8),
+                default_cmd_permit: true,
+                allowed_clients: ["pe-routers"],
+                services: [ServiceRule {
+                    service: "shell",
+                    set_attrs: [
+                        net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true },
+                        net.tacacs.AvPair { key: "role", value: "network-admin", mandatory: true },
+                    ],
+                }],
+                cmd_rules: [
+                    CmdRule { cmd_pattern: "^reload$", action: .Deny, message: "change window required" },
+                ],
+            },
+        ],
+    }
+    let alice: AuthIdentity = AuthIdentity { username: "alice", groups: ["netops"] }
+    let bob: AuthIdentity = AuthIdentity { username: "bob", groups: ["ro"] }
+    let ctx: PolicyContext = PolicyContext {
+        client_name: "pe-routers",
+        client_ip: "10.0.0.1",
+        rem_addr: "192.0.2.10",
+        now_unix: 1_709_209_845i64,
+    }
+
+    // 1. Service shell PassAdd adds priv-lvl=15, role=network-admin, timeout*15 (child wins on priv-lvl!).
+    let s1: net.tacacs.AuthorResponse = authorize_request(cfg, alice, ctx, net.tacacs.AuthorRequest {
+        user: "alice",
+        args: ["service=shell", "cmd="],
+    })
+    assert s1.status is .PassAdd
+    let s1_pairs: Vec<net.tacacs.AvPair> = net.tacacs.parse_av_pairs(s1.args)?
+    assert net.tacacs.find_av_pair(s1_pairs, "priv-lvl") == .Some(net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true })
+    assert net.tacacs.find_av_pair(s1_pairs, "role") == .Some(net.tacacs.AvPair { key: "role", value: "network-admin", mandatory: true })
+    assert net.tacacs.find_av_pair(s1_pairs, "timeout") == .Some(net.tacacs.AvPair { key: "timeout", value: "15", mandatory: false })
+
+    // 2. Optional client `priv-lvl*1` overridden by policy -> PassRepl.
+    let s2: net.tacacs.AuthorResponse = authorize_request(cfg, alice, ctx, net.tacacs.AuthorRequest {
+        user: "alice",
+        args: ["service=shell", "cmd=", "priv-lvl*1"],
+    })
+    assert s2.status is .PassRepl
+
+    // 3. Conflicting mandatory client `priv-lvl=1` -> Fail.
+    let s3: net.tacacs.AuthorResponse = authorize_request(cfg, alice, ctx, net.tacacs.AuthorRequest {
+        user: "alice",
+        args: ["service=shell", "cmd=", "priv-lvl=1"],
+    })
+    assert s3.status is .Fail
+
+    // 4. Per-command authorization with Cisco <cr> sentinel stripping.
+    let c1: net.tacacs.AuthorResponse = authorize_request(cfg, bob, ctx, net.tacacs.AuthorRequest {
+        user: "bob",
+        args: net.tacacs.shell_command_args("show", ["ip", "route", "10.0.0.0/8"]),
+    })
+    assert c1.status is .PassAdd
+    let c2: net.tacacs.AuthorResponse = authorize_request(cfg, bob, ctx, net.tacacs.AuthorRequest {
+        user: "bob",
+        args: net.tacacs.shell_command_args("configure", ["terminal"]),
+    })
+    assert c2.status is .Fail
+    let c3: net.tacacs.AuthorResponse = authorize_request(cfg, alice, ctx, net.tacacs.AuthorRequest {
+        user: "alice",
+        args: net.tacacs.shell_command_args("reload", []),
+    })
+    assert c3.status is .Fail && c3.server_msg == "change window required"
+
+    // 5. Client group ACL denies netops on an unlisted NAS client.
+    let wrong_nas: PolicyContext = PolicyContext { client_name: "edge-switch", client_ip: "10.9.9.9", rem_addr: "192.0.2.10", now_unix: 1_709_209_845i64 }
+    let c4: net.tacacs.AuthorResponse = authorize_request(cfg, alice, wrong_nas, net.tacacs.AuthorRequest {
+        user: "alice",
+        args: ["service=shell", "cmd="],
+    })
+    assert c4.status is .Fail
+
+    // 6. UTC time window checks (2024-02-29 is Thursday = bit 4, 12:30 UTC = 750 min).
+    let win_thu: TimeWindow = TimeWindow { days_mask: 1u8 << 4u8, start_minute: 480u16, end_minute: 1080u16 }
+    assert time_window_allows(win_thu, 1_709_209_845i64)
+    let win_fri: TimeWindow = TimeWindow { days_mask: 1u8 << 5u8, start_minute: 480u16, end_minute: 1080u16 }
+    assert !time_window_allows(win_fri, 1_709_209_845i64)
+    let overnight: TimeWindow = TimeWindow { days_mask: 0x7fu8, start_minute: 1320u16, end_minute: 360u16 }
+    assert !time_window_allows(overnight, 1_709_209_845i64) // 12:30 UTC outside 22:00..06:00
+    assert time_window_allows(overnight, 1_709_168_400i64)  // 01:00 UTC inside 22:00..06:00
+}
+
+test "ldap filter injection escaping, group mapping, group cache ttl, and audit formatting" {
+    let hostile: str = "admin)(|(uid=*"
+    let rendered: str = render_ldap_filter("(&(objectClass=user)(uid={user}))", hostile, "")
+    let parsed: net.ldap.Filter = net.ldap.parse_filter(rendered)?
+    assert parsed is .And { .. }
+
+    let lcfg: LdapConfig = LdapConfig {
+        urls: ["ldaps://127.0.0.1:636"],
+        base_dn: "dc=corp,dc=local",
+        group_map: [
+            GroupMapping { ldap_group: "NetOps-Admins", policy_group: "netops" },
+            GroupMapping { ldap_group: "cn=noc,ou=groups,dc=corp,dc=local", policy_group: "noc" },
+        ],
+        default_groups: ["readonly"],
+    }
+    let mapped: Vec<str> = map_ldap_groups(lcfg, [
+        "CN=NetOps-Admins,OU=Groups,DC=corp,DC=local",
+        "CN=NOC,OU=Groups,DC=corp,DC=local",
+    ])
+    assert mapped.len() == 3u64 && mapped[0] == "netops" && mapped[1] == "noc" && mapped[2] == "readonly"
+
+    // GroupCache TTL semantics.
+    let cache: GroupCache = GroupCache.with_capacity(2u64)
+    cache.put(AuthIdentity { username: "alice", groups: ["netops"] }, 1000i64)
+    assert cache.get("alice", 999i64) is .Some(_)
+    assert cache.get("alice", 1000i64) is .None
+    cache.invalidate("alice")
+    assert cache.get("alice", 500i64) is .None
+
+    // Audit timestamp, JSONL, and strict RFC 5424 Syslog formatting.
+    assert format_unix_rfc3339(0i64) == "1970-01-01T00:00:00Z"
+    assert format_unix_rfc3339(1_709_209_845i64) == "2024-02-29T12:30:45Z"
+    let ev: AuditEvent = AuditEvent {
+        timestamp_unix: 1_709_209_845i64,
+        kind: .Author,
+        client_name: "pe01",
+        client_ip: "10.0.0.1",
+        user: "alice",
+        port: "vty0",
+        rem_addr: "192.0.2.5",
+        service: "shell",
+        action: "authorize",
+        status: "pass_add",
+        args: ["service=shell", "cmd=show"],
+    }
+    let line: str = format_audit_jsonl(ev)
+    assert std.json.Value.parse(line)? is .Object { .. }
+    let smsg: net.syslog.Message = build_syslog_message(AccountingConfig { hostname: "tac01.example" }, ev)
+    let wire: str = net.syslog.encode_rfc5424_strict(smsg)?
+    assert !wire.is_empty()
+}
+
+test "sans-io connection state: RFC 9887 TLS unencrypted rule and SINGLE_CONNECT interleaved multiplexing" {
+    provide { Directory.Disabled, AuditSink.Null } {
+        let secret: str = "shared-key"
+        let cfg: Config = Config {
+            listeners: [Listener { bind: std.sys.SocketAddr.localhost(49u16), single_connect: true }],
+            clients: [NasClient { name: "r1", cidrs: [parse_cidr("127.0.0.1/32")?], secret: secret.clone() }],
+            users: [
+                LocalUser { username: "alice", password: .Clear { value: "alice-pw" } },
+                LocalUser { username: "bob", password: .Clear { value: "bob-pw" } },
+            ],
+        }
+        let cache: GroupCache = GroupCache.new()
+
+        // 1. RFC 9887 TLS listener MUST reject obfuscated packet (FLAG_UNENCRYPTED unset).
+        let tls_conn: ConnectionState = ConnectionState.new(
+            .V4(std.sys.Ipv4Addr.LOCALHOST),
+            cfg.clients[0],
+            Listener { bind: std.sys.SocketAddr.localhost(300u16), tls: true },
+            cfg.limits,
+        )
+        let obf_body: Vec<u8> = net.tacacs.encode_authen_start(net.tacacs.AuthenStart {
+            action: .Login, authen_type: .Pap, user: "alice", data: std.bytes.of_str("alice-pw"),
+        })?
+        let obf_pkt: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: 0u8, session_id: 99u32 },
+            obf_body.view_of(),
+            secret,
+        )?
+        assert (try tls_conn.feed_and_process(obf_pkt.view_of(), cfg, 100i64, mut cache)) is .Err(.Protocol(.BadHeader))
+
+        // 2. Interleaved SINGLE_CONNECT multiplexing of two concurrent ASCII login sessions (sid 10 & sid 20).
+        let conn: ConnectionState = ConnectionState.new(
+            .V4(std.sys.Ipv4Addr.LOCALHOST),
+            cfg.clients[0],
+            cfg.listeners[0],
+            cfg.limits,
+        )
+        let s10_start: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: net.tacacs.FLAG_SINGLE_CONNECT, session_id: 10u32 },
+            net.tacacs.encode_authen_start(net.tacacs.AuthenStart { action: .Login, authen_type: .Ascii, user: "alice" })?.view_of(),
+            secret,
+        )?
+        let s20_start: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: net.tacacs.FLAG_SINGLE_CONNECT, session_id: 20u32 },
+            net.tacacs.encode_authen_start(net.tacacs.AuthenStart { action: .Login, authen_type: .Ascii, user: "bob" })?.view_of(),
+            secret,
+        )?
+        // Feed both START packets coalesced in one TCP chunk.
+        let both: std.bytes.Bytes = std.bytes.Bytes.new()
+        both.push_bytes(s10_start.view_of())
+        both.push_bytes(s20_start.view_of())
+        let step1: ConnStep = conn.feed_and_process(both.view_of(), cfg, 100i64, mut cache)?
+        assert step1.outbound.len() == 2u64 && !step1.close_after_send
+        let (h10, b10) = net.tacacs.decode_packet(step1.outbound[0].view_of(), secret, false)?
+        let (h20, b20) = net.tacacs.decode_packet(step1.outbound[1].view_of(), secret, false)?
+        assert h10.session_id == 10u32 && h10.seq_no == 2u8 && (net.tacacs.decode_authen_reply(b10.view_of())?.status is .GetPass)
+        assert h20.session_id == 20u32 && h20.seq_no == 2u8 && (net.tacacs.decode_authen_reply(b20.view_of())?.status is .GetPass)
+
+        // Complete sid 20 BEFORE sid 10!
+        let s20_cont: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 3u8, flags: net.tacacs.FLAG_SINGLE_CONNECT, session_id: 20u32 },
+            net.tacacs.encode_authen_continue(net.tacacs.AuthenContinue { user_msg: "bob-pw" })?.view_of(),
+            secret,
+        )?
+        let step2: ConnStep = conn.feed_and_process(s20_cont.view_of(), cfg, 100i64, mut cache)?
+        assert step2.outbound.len() == 1u64 && !step2.close_after_send
+        let (h20_fin, b20_fin) = net.tacacs.decode_packet(step2.outbound[0].view_of(), secret, false)?
+        assert h20_fin.session_id == 20u32 && h20_fin.seq_no == 4u8
+        assert net.tacacs.decode_authen_reply(b20_fin.view_of())?.status is .Pass
+
+        // Now complete sid 10 with abort = true.
+        let s10_abort: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 3u8, flags: net.tacacs.FLAG_SINGLE_CONNECT, session_id: 10u32 },
+            net.tacacs.encode_authen_continue(net.tacacs.AuthenContinue { abort: true })?.view_of(),
+            secret,
+        )?
+        let step3: ConnStep = conn.feed_and_process(s10_abort.view_of(), cfg, 100i64, mut cache)?
+        let (_, b10_fin) = net.tacacs.decode_packet(step3.outbound[0].view_of(), secret, false)?
+        assert net.tacacs.decode_authen_reply(b10_fin.view_of())?.status is .Fail
+    }
+}
+
+test "property: random ipv4 cidr containment is reflexive and monotonic" (_seed: u64, mut random: std.Tape) {
+    let a: u8 = random.pick(255u64).to_u8()
+    let b: u8 = random.pick(255u64).to_u8()
+    let c: u8 = random.pick(255u64).to_u8()
+    let d: u8 = random.pick(255u64).to_u8()
+    let p1: u8 = random.pick(32u64).to_u8()
+    let p2: u8 = random.pick(32u64).to_u8()
+    let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]))
+    let broad: u8 = if p1 < p2 { p1 } else { p2 }
+    let narrow: u8 = if p1 < p2 { p2 } else { p1 }
+    let c_broad: Cidr = Cidr { ip, prefix_len: broad }
+    let c_narrow: Cidr = Cidr { ip, prefix_len: narrow }
+    assert c_broad.contains(ip) && c_narrow.contains(ip)
+    let other: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([
+        random.pick(255u64).to_u8(),
+        random.pick(255u64).to_u8(),
+        random.pick(255u64).to_u8(),
+        random.pick(255u64).to_u8(),
+    ]))
+    if c_narrow.contains(other) {
+        assert c_broad.contains(other)
+    }
+}
+
+test "property: render_ldap_filter neutralizes arbitrary ascii usernames against filter injection" (_seed: u64, mut random: std.Tape) {
+    let n: u64 = 1u64 + random.pick(24u64)
+    let raw: str = ""
+    for _ in 0..n {
+        let ch: u8 = (0x20u64 + random.pick(94u64)).to_u8()
+        raw.push_byte(ch & 0x7fu8)
+    }
+    let rendered: str = render_ldap_filter("(uid={user})", raw, "")
+    let filt: net.ldap.Filter = net.ldap.parse_filter(rendered)?
+    match filt {
+        .Equality { attr, value } => {
+            assert attr == "uid"
+            assert std.bytes.eq(value.view_of(), std.bytes.of_str(raw).view_of())
+        },
+        _ => assert false,
+    }
+}

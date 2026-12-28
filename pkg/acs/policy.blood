@@ -1,0 +1,397 @@
+/// Pure RFC 8907 §6 RBAC authorization engine (`namespace acs`):
+/// - Deterministic group inheritance resolution (cycle-safe)
+/// - Access constraint checks (disabled/expired account, client ACL, source CIDR, UTC time window)
+/// - Service authorization with RFC 8907 §6.2 mandatory (`=`) / optional (`*`) AV-pair merging
+/// - Per-command & argument authorization via linear-time `pkg/regex` matchers
+///
+/// Pure Blood, zero FFI, zero host capabilities.
+namespace acs
+
+/// Request context supplied to access-control and authorization decisions.
+@derive(std.Eq, std.Show)
+pub struct PolicyContext {
+    pub client_name: str = "",
+    pub client_ip: str = "",
+    pub rem_addr: str = "",
+    pub now_unix: i64 = 0,
+}
+
+priv fn vec_contains_u64(v: [u64], target: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == target { return true }
+    }
+    false
+}
+
+priv fn vec_contains_str(v: [str], target: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == target { return true }
+    }
+    false
+}
+
+/// Expands `initial_groups` through `PolicyGroup.parent_groups` in deterministic pre-order
+/// (child policy precedes parent policy, deduplicated, cycle-safe).
+pub fn resolve_effective_groups(config: Config, initial_groups: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    // Push initial groups in reverse so popping visits them in declaration order.
+    let n: u64 = initial_groups.len()
+    for rev in 0..n {
+        let name: str = initial_groups[n - 1u64 - rev]
+        if find_group_index(config.groups.view_of(), name) is .Some(idx) {
+            stack.push(idx)
+        }
+    }
+    while !stack.is_empty() {
+        let idx: u64 = stack.pop() catch { std.NotFound {} => break }
+        if vec_contains_u64(out.view_of(), idx) { continue }
+        out.push(idx)
+        let parents: Vec<str> = config.groups[idx].parent_groups
+        let pn: u64 = parents.len()
+        for rev in 0..pn {
+            let pname: str = parents[pn - 1u64 - rev]
+            if find_group_index(config.groups.view_of(), pname) is .Some(pidx) {
+                if !vec_contains_u64(out.view_of(), pidx) {
+                    stack.push(pidx)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `now_unix` (UTC Unix seconds) falls within `window`.
+pub fn time_window_allows(window: TimeWindow, now_unix: i64) -> bool {
+    // Euclidean floor division handles negative timestamps safely.
+    let days: i64 = if now_unix >= 0i64 {
+        now_unix / 86_400i64
+    } else {
+        (now_unix - 86_399i64) / 86_400i64
+    }
+    let rem_sec: i64 = now_unix - days * 86_400i64
+    // 1970-01-01 was Thursday (day 4, with Sunday = 0 .. Saturday = 6).
+    let dow_raw: i64 = (days + 4i64) % 7i64
+    let dow: u8 = (if dow_raw < 0i64 { dow_raw + 7i64 } else { dow_raw }).to_u8()
+    if (window.days_mask & (1u8 << dow)) == 0u8 { return false }
+
+    let minute: u16 = (rem_sec / 60i64).to_u16()
+    if window.start_minute == window.end_minute {
+        return true
+    }
+    if window.start_minute < window.end_minute {
+        minute >= window.start_minute && minute < window.end_minute
+    } else {
+        // Overnight window (e.g. 22:00..06:00).
+        minute >= window.start_minute || minute < window.end_minute
+    }
+}
+
+/// Evaluates identity and group-level access constraints (disabled, expiry, source CIDRs,
+/// allowed NAS clients, and UTC time windows). Returns `.None` if allowed or `.Some(reason)`.
+pub fn check_access_constraints(
+    config: Config,
+    identity: AuthIdentity,
+    group_idxs: [u64],
+    ctx: PolicyContext,
+) -> Option<str> {
+    if identity.disabled { return .Some("account disabled") }
+    if identity.expires_unix is .Some(exp) && ctx.now_unix > 0i64 && ctx.now_unix >= exp {
+        return .Some("account expired")
+    }
+    if !identity.source_cidrs.is_empty() {
+        let src: str = if !ctx.rem_addr.is_empty() { ctx.rem_addr } else { ctx.client_ip }
+        if !ip_allowed_by_cidrs(identity.source_cidrs.view_of(), src) {
+            return .Some("source address not permitted for user")
+        }
+    }
+    for i in 0..group_idxs.len() {
+        let g: PolicyGroup = config.groups[group_idxs[i]]
+        if !g.allowed_clients.is_empty() && !vec_contains_str(g.allowed_clients.view_of(), ctx.client_name) {
+            return .Some("NAS client '${ctx.client_name}' not permitted for group '${g.name}'")
+        }
+        if !g.allowed_rem_cidrs.is_empty() && !ip_allowed_by_cidrs(g.allowed_rem_cidrs.view_of(), ctx.rem_addr) {
+            return .Some("remote address '${ctx.rem_addr}' not permitted for group '${g.name}'")
+        }
+        if g.time_window is .Some(tw) && ctx.now_unix > 0i64 && !time_window_allows(tw, ctx.now_unix) {
+            return .Some("outside permitted UTC access window for group '${g.name}'")
+        }
+    }
+    .None
+}
+
+priv fn effective_priv_lvl(config: Config, identity: AuthIdentity, group_idxs: [u64]) -> Option<u8> {
+    if identity.priv_lvl is .Some(p) { return .Some(p) }
+    for i in 0..group_idxs.len() {
+        if config.groups[group_idxs[i]].priv_lvl is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn regex_matches_str(pattern: str, text: str) -> bool {
+    let m: regex.Matcher = match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+        .Ok(compiled) => compiled,
+        .Err(_) => return false,
+    }
+    m.is_match_bytes_at(text, 0u64)
+}
+
+priv fn format_cmd_args_joined(pairs: [net.tacacs.AvPair]) -> str {
+    let out: str = ""
+    let first: bool = true
+    for i in 0..pairs.len() {
+        if pairs[i].key == "cmd-arg" && pairs[i].value != "<cr>" {
+            if !first { out.push(" ") }
+            out.push(pairs[i].value)
+            first = false
+        }
+    }
+    out
+}
+
+priv fn evaluate_command_author(
+    config: Config,
+    group_idxs: [u64],
+    cmd_name: str,
+    full_args: str,
+) -> net.tacacs.AuthorResponse {
+    let default_permit: bool = false
+    for i in 0..group_idxs.len() {
+        let g: PolicyGroup = config.groups[group_idxs[i]]
+        if g.default_cmd_permit { default_permit = true }
+        for k in 0..g.cmd_rules.len() {
+            let rule: CmdRule = g.cmd_rules[k]
+            if !regex_matches_str(rule.cmd_pattern, cmd_name) { continue }
+            let args_ok: bool = if rule.arg_patterns.is_empty() {
+                true
+            } else {
+                for a in 0..rule.arg_patterns.len() {
+                    if regex_matches_str(rule.arg_patterns[a], full_args) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !args_ok { continue }
+            return match rule.action {
+                .Permit => net.tacacs.AuthorResponse {
+                    status: .PassAdd,
+                    args: net.tacacs.format_av_pairs(rule.add_attrs),
+                    server_msg: rule.message.clone(),
+                },
+                .Deny => net.tacacs.AuthorResponse {
+                    status: .Fail,
+                    server_msg: if rule.message.is_empty() {
+                        "Command '${cmd_name}' denied by policy"
+                    } else {
+                        rule.message.clone()
+                    },
+                },
+            }
+        }
+    }
+    if default_permit {
+        net.tacacs.AuthorResponse { status: .PassAdd }
+    } else {
+        net.tacacs.AuthorResponse {
+            status: .Fail,
+            server_msg: "Command '${cmd_name}' not authorized",
+        }
+    }
+}
+
+priv fn av_list_has_key(pairs: [net.tacacs.AvPair], key: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key { return true }
+    }
+    false
+}
+
+priv fn av_list_find(pairs: [net.tacacs.AvPair], key: str) -> Option<net.tacacs.AvPair> {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key {
+            return .Some(net.tacacs.AvPair {
+                key: pairs[i].key.clone(),
+                value: pairs[i].value.clone(),
+                mandatory: pairs[i].mandatory,
+            })
+        }
+    }
+    .None
+}
+
+priv fn evaluate_service_author(
+    config: Config,
+    identity: AuthIdentity,
+    group_idxs: [u64],
+    req_pairs: [net.tacacs.AvPair],
+    svc_name: str,
+    proto_opt: Option<str>,
+) -> net.tacacs.AuthorResponse {
+    let matched_rule: bool = false
+    let permitted: bool = false
+    let policy_attrs: Vec<net.tacacs.AvPair> = []
+
+    for i in 0..group_idxs.len() {
+        let g: PolicyGroup = config.groups[group_idxs[i]]
+        for j in 0..g.services.len() {
+            let sr: ServiceRule = g.services[j]
+            if sr.service != svc_name && sr.service != "*" { continue }
+            if sr.protocol is .Some(rp) {
+                match proto_opt {
+                    .Some(qp) => { if qp != rp { continue } },
+                    .None => continue,
+                }
+            }
+            matched_rule = true
+            if sr.default_permit { permitted = true }
+            for k in 0..sr.set_attrs.len() {
+                let pa: net.tacacs.AvPair = sr.set_attrs[k]
+                if !av_list_has_key(policy_attrs.view_of(), pa.key) {
+                    policy_attrs.push(net.tacacs.AvPair {
+                        key: pa.key.clone(),
+                        value: pa.value.clone(),
+                        mandatory: pa.mandatory,
+                    })
+                }
+            }
+        }
+    }
+
+    if !matched_rule {
+        if !identity.default_service_permit {
+            return net.tacacs.AuthorResponse {
+                status: .Fail,
+                server_msg: "Service '${svc_name}' not authorized",
+            }
+        }
+        permitted = true
+    }
+    if !permitted {
+        return net.tacacs.AuthorResponse {
+            status: .Fail,
+            server_msg: "Service '${svc_name}' denied by policy",
+        }
+    }
+
+    // Synthesize `priv-lvl=<n>` for shell service when configured on user/group.
+    if svc_name == "shell" && !av_list_has_key(policy_attrs.view_of(), "priv-lvl") {
+        if effective_priv_lvl(config, identity, group_idxs) is .Some(lvl) {
+            policy_attrs.push(net.tacacs.AvPair {
+                key: "priv-lvl",
+                value: std.text.show(lvl),
+                mandatory: true,
+            })
+        }
+    }
+
+    // RFC 8907 §6.2 AV-pair reconciliation:
+    // - Mandatory (`=`) client pair conflicting with server policy -> Fail.
+    // - Optional (`*`) client pair overridden by server policy -> PassRepl with full merged list.
+    // - Otherwise -> PassAdd with added policy pairs.
+    let need_replace: bool = false
+    let merged: Vec<net.tacacs.AvPair> = []
+    for i in 0..req_pairs.len() {
+        let rp: net.tacacs.AvPair = req_pairs[i]
+        match av_list_find(policy_attrs.view_of(), rp.key) {
+            .Some(sp) => {
+                if rp.value == sp.value {
+                    merged.push(net.tacacs.AvPair {
+                        key: rp.key.clone(),
+                        value: rp.value.clone(),
+                        mandatory: rp.mandatory || sp.mandatory,
+                    })
+                } else if rp.mandatory {
+                    return net.tacacs.AuthorResponse {
+                        status: .Fail,
+                        server_msg: "Mandatory attribute '${rp.key}=${rp.value}' conflicts with policy",
+                    }
+                } else {
+                    need_replace = true
+                    merged.push(sp)
+                }
+            },
+            .None => merged.push(net.tacacs.AvPair {
+                key: rp.key.clone(),
+                value: rp.value.clone(),
+                mandatory: rp.mandatory,
+            }),
+        }
+    }
+
+    let added: Vec<net.tacacs.AvPair> = []
+    for i in 0..policy_attrs.len() {
+        let sp: net.tacacs.AvPair = policy_attrs[i]
+        if !av_list_has_key(req_pairs, sp.key) {
+            let copy: net.tacacs.AvPair = net.tacacs.AvPair {
+                key: sp.key.clone(),
+                value: sp.value.clone(),
+                mandatory: sp.mandatory,
+            }
+            merged.push(net.tacacs.AvPair {
+                key: copy.key.clone(),
+                value: copy.value.clone(),
+                mandatory: copy.mandatory,
+            })
+            added.push(copy)
+        }
+    }
+
+    if need_replace {
+        net.tacacs.AuthorResponse {
+            status: .PassRepl,
+            args: net.tacacs.format_av_pairs(merged),
+        }
+    } else {
+        net.tacacs.AuthorResponse {
+            status: .PassAdd,
+            args: net.tacacs.format_av_pairs(added),
+        }
+    }
+}
+
+/// Evaluates an RFC 8907 §6 `AuthorRequest` for resolved `identity` under `config` and `ctx`.
+pub fn authorize_request(
+    config: Config,
+    identity: AuthIdentity,
+    ctx: PolicyContext,
+    req: net.tacacs.AuthorRequest,
+) -> net.tacacs.AuthorResponse {
+    let req_pairs: Vec<net.tacacs.AvPair> = match try net.tacacs.parse_av_pairs(req.args) {
+        .Ok(p) => p,
+        .Err(_) => return net.tacacs.AuthorResponse {
+            status: .Error,
+            server_msg: "Malformed AV-pair in authorization request",
+        },
+    }
+
+    let group_idxs: Vec<u64> = resolve_effective_groups(config, identity.groups.view_of())
+    if check_access_constraints(config, identity, group_idxs.view_of(), ctx) is .Some(reason) {
+        return net.tacacs.AuthorResponse { status: .Fail, server_msg: reason }
+    }
+
+    let svc_name: str = match av_list_find(req_pairs.view_of(), "service") {
+        .Some(p) => p.value,
+        .None => "",
+    }
+    let proto_opt: Option<str> = match av_list_find(req_pairs.view_of(), "protocol") {
+        .Some(p) => .Some(p.value),
+        .None => .None,
+    }
+
+    // Distinguish per-command authorization (`cmd=<non-empty>`) from shell/service authorization.
+    match av_list_find(req_pairs.view_of(), "cmd") {
+        .Some(cmd_pair) => {
+            if !cmd_pair.value.is_empty() {
+                let full_args: str = format_cmd_args_joined(req_pairs.view_of())
+                return evaluate_command_author(config, group_idxs.view_of(), cmd_pair.value, full_args)
+            }
+        },
+        .None => (),
+    }
+
+    evaluate_service_author(config, identity, group_idxs.view_of(), req_pairs.view_of(), svc_name, proto_opt)
+}
