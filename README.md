@@ -49,6 +49,25 @@ ACS_CORE_SECRET=s3cr3t ./blood-acs --config examples/blood-acs.toml --check
 ACS_CORE_SECRET=s3cr3t ./blood-acs --config examples/blood-acs.toml
 ```
 
+## Embedded Web UI Screenshots
+
+The optional zero-build Web UI (`[web]` in TOML or `--web-bind`) is embedded directly inside the single `blood-acs` binary — zero Node/npm build step and zero external CDN assets.
+
+### Dashboard & Live SSE Telemetry
+![Dashboard & Live SSE Telemetry](docs/screenshots/dashboard.png)
+
+### RBAC Policy Simulator
+![RBAC Policy Simulator](docs/screenshots/policy-simulator.png)
+
+### NAS Inventory & Live Hit Counters
+![NAS Inventory](docs/screenshots/inventory.png)
+
+### Audit & Accounting Explorer
+![Audit & Accounting Explorer](docs/screenshots/audit.png)
+
+### Live TOML Config Editor & Revision Rollback
+![Configuration & Revisions](docs/screenshots/config-revisions.png)
+
 ## Workspace Layout
 
 - `pkg/acs` (`acs`): Shared AAA engine & TACACS+ protocol library (`types`, `cidr`, `password`, `config`, `config_render`, `policy`, `auth`, `audit`, `session`, `listener`) plus unit, property, and live TCP/TLS/LDAP loopback tests.

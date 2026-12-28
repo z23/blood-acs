@@ -257,7 +257,7 @@ pub const UI_APP_JS: str = "(function() {
           rows.forEach(function(r) {
             var pct = Math.max(4, Math.round((r.count / maxV) * 100));
             body.appendChild(el('div', { class: 'bar-row' }, [
-              el('span', { class: 'mono', text: r.label }),
+              el('span', { class: 'mono bar-label', title: r.label, text: r.label }),
               el('div', { class: 'bar-track' }, [el('div', { class: 'bar-fill' + (danger ? ' danger' : ''), style: 'width:' + pct + '%' })]),
               el('span', { class: 'mono muted', style: 'text-align:right', text: String(r.count) })
             ]));
