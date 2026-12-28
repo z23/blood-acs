@@ -154,3 +154,24 @@ hostname = "acs01.isp.example"
 log_authen = true
 log_author = true
 log_acct = true
+
+# Optional zero-build embedded Web UI & REST/SSE API (disabled by default; zero overhead when off)
+# Enable here or override bind at runtime with `--web-bind 127.0.0.1:8080`
+# [web]
+# enabled = true
+# bind = "127.0.0.1:8080"
+# tls = false
+# # cert_pem = "/etc/blood-acs/web.crt"
+# # key_pem = "/etc/blood-acs/web.key"
+# db_path = "/var/lib/blood-acs/acs.db"
+# read_only = false                # Set true (or pass --web-readonly) for GitOps deployments
+# session_secret = "${ACS_WEB_SECRET}" # Optional; ephemeral CSPRNG key generated on startup if omitted
+# session_ttl_secs = 28800
+# # ldap_admin_groups = ["netops"] # Optional: allow LDAP users mapped to these groups to log in as admin
+#
+# [[web.admin]]
+# username = "admin"
+# # Generate with: blood-acs --hash-password '<secret>'
+# password = "clear:change-me-web-admin"
+# role = "admin"                   # "admin" (full CRUD/reload) | "auditor" (read-only + simulator + CSV)
+

@@ -1,0 +1,301 @@
+/// Web UI authentication, signed session cookies (keyed BLAKE3 via `http.Cookie`),
+/// CSRF verification, and per-account brute-force lockout (`namespace acs.web`).
+namespace acs.web
+
+/// Cookie name used for signed `HttpOnly; SameSite=Strict` Web UI sessions.
+pub const SESSION_COOKIE_NAME: str = "blood_acs_session"
+
+/// Brute-force lockout thresholds for Web UI login attempts.
+pub const MAX_FAILED_LOGINS: u64 = 5
+pub const LOCKOUT_DURATION_SECS: i64 = 300
+
+/// Authenticated Web UI session decoded from a verified signed cookie.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub username: str,
+    pub role: acs.WebRole,
+    pub exp_unix: i64,
+    pub csrf: str,
+}
+
+@derive(Copy)
+priv struct LockoutEntry {
+    priv failures: u64,
+    priv locked_until: i64,
+}
+
+/// Thread-safe Web UI session signer and login lockout manager.
+/// Structurally linear via `std.sync.Mutex`; release with [[AuthManager.close]].
+pub struct AuthManager {
+    priv secret: [u8; 32],
+    priv secure_cookie: bool,
+    priv ttl_secs: u64,
+    priv lockouts: std.sync.Mutex<Map<str, LockoutEntry>>,
+}
+
+priv fn hex_encode_bytes(data: [u8]) -> str {
+    let out: str = std.text.with_capacity(data.len() * 2u64)
+    std.enc.push_hex(mut out, data, data.len())
+    out
+}
+
+priv fn ascii_lower_key(s: str) -> str {
+    let b: [u8] = s
+    let out: str = std.text.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 0x41u8 && c <= 0x5au8 {
+            out.push_byte((c + 32u8) & 0x7fu8)
+        } else if c < 0x80u8 {
+            out.push_byte(c & 0x7fu8)
+        } else {
+            out.push_byte(0x3fu8)
+        }
+    }
+    out
+}
+
+/// Initializes an [[AuthManager]] from `web_config`. When `web_config.session_secret` is set,
+/// derives a 32-byte signing key via keyed BLAKE3; otherwise draws 32 CSPRNG bytes for an
+/// ephemeral per-boot signing key.
+pub fn AuthManager.new(web_config: acs.WebConfig) -> AuthManager needs { std.sys.Random } fails { acs.Error } {
+    let key: [u8; 32] = [0u8; 32]
+    if !web_config.session_secret.is_empty() {
+        let raw: [u8] = web_config.session_secret
+        key = std.hash.blake3_derive_key("blood-acs web session key v1", raw)
+    } else {
+        let rand_bytes: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+            e => fail .Crypto { detail: "CSPRNG failed for web session key: ${std.text.show(e)}" }
+        }
+        if rand_bytes.len() < 32u64 {
+            fail .Crypto { detail: "short CSPRNG output for web session key" }
+        }
+        for i in 0..32u64 {
+            key[i] = rand_bytes[i]
+        }
+    }
+    let ttl: u64 = if web_config.session_ttl_secs == 0u64 { 28_800u64 } else { web_config.session_ttl_secs }
+    AuthManager {
+        secret: key,
+        secure_cookie: web_config.tls,
+        ttl_secs: ttl,
+        lockouts: std.sync.Mutex.new(Map.new()),
+    }
+}
+
+/// Releases the lockout state and wipes the in-memory signing key.
+pub fn AuthManager.close(move am: AuthManager) {
+    let AuthManager { secret, secure_cookie: _, ttl_secs: _, lockouts } = move am
+    std.mem.volatile_zero(mut secret)
+    let _ = std.sync.Mutex.into_inner(move lockouts)
+}
+
+/// Returns `.Some(remaining_secs)` if `username` is currently locked out after repeated failures.
+pub fn AuthManager.check_lockout(am: AuthManager, username: str, now_unix: i64) -> Option<i64> {
+    let key: str = ascii_lower_key(username)
+    std.sync.Mutex.with<Map<str, LockoutEntry>, Option<i64>>(am.lockouts, |mut map: Map<str, LockoutEntry>| -> Option<i64> {
+        match map.get_view(key) {
+            .Some(entry) => {
+                if entry.locked_until > now_unix {
+                    .Some(entry.locked_until - now_unix)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// Records a failed login attempt for `username`, locking the account after [[MAX_FAILED_LOGINS]].
+pub fn AuthManager.record_failure(am: AuthManager, username: str, now_unix: i64) -> u64 {
+    let key: str = ascii_lower_key(username)
+    std.sync.Mutex.with<Map<str, LockoutEntry>, u64>(am.lockouts, |mut map: Map<str, LockoutEntry>| -> u64 {
+        let prev_fails: u64 = match map.get_view(key) {
+            .Some(entry) => if entry.locked_until > 0i64 && entry.locked_until <= now_unix {
+                0u64
+            } else {
+                entry.failures
+            },
+            .None => 0u64,
+        }
+        let next_fails: u64 = prev_fails + 1u64
+        let locked_until: i64 = if next_fails >= MAX_FAILED_LOGINS {
+            now_unix + LOCKOUT_DURATION_SECS
+        } else {
+            0i64
+        }
+        // Bound map growth against username-spray DoS.
+        if map.len() >= 4096u64 {
+            map.clear()
+        }
+        let _ = map.put(key, LockoutEntry { failures: next_fails, locked_until })
+        next_fails
+    })
+}
+
+/// Clears failed login tracking for `username` after a successful authentication.
+pub fn AuthManager.clear_failures(am: AuthManager, username: str) {
+    let key: str = ascii_lower_key(username)
+    std.sync.Mutex.with<Map<str, LockoutEntry>, ()>(am.lockouts, |mut map: Map<str, LockoutEntry>| -> () {
+        let _ = map.remove(key)
+    })
+}
+
+/// Mints a new [[Session]] with a fresh 192-bit CSPRNG CSRF token and returns `(session, set_cookie_header)`.
+pub fn AuthManager.issue_session(
+    am: AuthManager,
+    username: str,
+    role: acs.WebRole,
+    now_unix: i64,
+) -> (Session, str) needs { std.sys.Random } fails { acs.Error } {
+    let csrf_raw: Vec<u8> = std.sys.Random.bytes(24u64) catch {
+        e => fail .Crypto { detail: "CSPRNG failed for CSRF token: ${std.text.show(e)}" }
+    }
+    let csrf: str = hex_encode_bytes(csrf_raw.view_of())
+    let exp_unix: i64 = now_unix + am.ttl_secs.to_i64()
+
+    let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("u", username)
+    w.field_str("r", role.label())
+    w.field_i64("exp", exp_unix)
+    w.field_str("csrf", csrf)
+    w.end_object()
+    let payload: str = w.finish()
+
+    let signed: str = http.Cookie.sign(am.secret, payload)
+    let cookie_opts: http.CookieOptions = http.CookieOptions {
+        http_only: true,
+        secure: am.secure_cookie,
+        same_site: http.SameSite.Strict,
+        path: "/",
+        max_age: .Some(am.ttl_secs),
+    }
+    let set_cookie: str = match http.Cookie.format(SESSION_COOKIE_NAME, signed, cookie_opts) {
+        .Some(s) => s,
+        .None => fail .Crypto { detail: "failed to format signed session cookie" },
+    }
+    let sess: Session = Session {
+        username: username.clone(),
+        role,
+        exp_unix,
+        csrf,
+    }
+    (sess, set_cookie)
+}
+
+/// Builds a `Set-Cookie` header value that immediately expires the Web UI session cookie.
+pub fn AuthManager.clear_cookie_header(am: AuthManager) -> str {
+    let cookie_opts: http.CookieOptions = http.CookieOptions {
+        http_only: true,
+        secure: am.secure_cookie,
+        same_site: http.SameSite.Strict,
+        path: "/",
+        max_age: .Some(0u64),
+    }
+    match http.Cookie.format(SESSION_COOKIE_NAME, "", cookie_opts) {
+        .Some(s) => s,
+        .None => "${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly",
+    }
+}
+
+/// Verifies the `Cookie` header against `am`'s signing key and checks session expiration.
+pub fn AuthManager.verify_cookie_header(
+    am: AuthManager,
+    cookie_header: Option<str>,
+    now_unix: i64,
+) -> Option<Session> {
+    let .Some(hdr) = cookie_header else { return .None }
+    let .Some(signed) = http.Cookie.get(hdr, SESSION_COOKIE_NAME) else { return .None }
+    let .Some(payload) = http.Cookie.verify(am.secret, signed) else { return .None }
+    let parsed: std.json.Value = match try std.json.Value.parse(payload) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some(u_val) = parsed.get_view("u") else { return .None }
+    let .Some(r_val) = parsed.get_view("r") else { return .None }
+    let .Some(exp_val) = parsed.get_view("exp") else { return .None }
+    let .Some(csrf_val) = parsed.get_view("csrf") else { return .None }
+    let .Some(username) = u_val.as_str() else { return .None }
+    let .Some(role_str) = r_val.as_str() else { return .None }
+    let .Some(exp_unix) = exp_val.as_i64() else { return .None }
+    let .Some(csrf) = csrf_val.as_str() else { return .None }
+    if username.is_empty() || csrf.is_empty() || now_unix >= exp_unix {
+        return .None
+    }
+    let role: acs.WebRole = if role_str == "admin" {
+        .Admin
+    } else if role_str == "auditor" {
+        .Auditor
+    } else {
+        return .None
+    }
+    .Some(Session { username, role, exp_unix, csrf })
+}
+
+/// Verifies the `X-CSRF-Token` request header in constant time against `session.csrf`.
+pub fn verify_csrf_token(session: Session, header_val: Option<str>) -> bool {
+    let .Some(tok) = header_val else { return false }
+    let a: [u8] = session.csrf
+    let b: [u8] = tok
+    if a.is_empty() || a.len() != b.len() { return false }
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn list_contains_ci(haystack: [str], needle: str) -> bool {
+    let low_n: str = ascii_lower_key(needle)
+    for i in 0..haystack.len() {
+        if ascii_lower_key(haystack[i]) == low_n {
+            return true
+        }
+    }
+    false
+}
+
+/// Authenticates a Web UI operator against `[[web.admin]]` local accounts or `web.ldap_admin_groups`.
+pub fn authenticate_web_login(
+    config: acs.Config,
+    username: str,
+    password: str,
+) -> Option<acs.WebRole> needs { acs.Directory } {
+    if username.is_empty() || password.is_empty() { return .None }
+    let .Some(wc) = config.web else { return .None }
+
+    for i in 0..wc.admins.len() {
+        let admin: acs.WebAdmin = wc.admins[i]
+        if admin.username == username {
+            match admin.password {
+                .Ldap => {
+                    let .Some(lc) = config.ldap else { return .None }
+                    return match try acs.Directory.authenticate(lc, username, password) {
+                        .Ok(.Pass { identity }) if !identity.disabled => .Some(admin.role),
+                        _ => .None,
+                    }
+                },
+                .Deny => return .None,
+                other => {
+                    return match try acs.verify_password_spec(other, password) {
+                        .Ok(true) => .Some(admin.role),
+                        _ => .None,
+                    }
+                },
+            }
+        }
+    }
+
+    if !wc.ldap_admin_groups.is_empty() {
+        if config.ldap is .Some(lc) {
+            if (try acs.Directory.authenticate(lc, username, password)) is .Ok(.Pass { identity }) {
+                if !identity.disabled {
+                    for j in 0..identity.groups.len() {
+                        if list_contains_ci(wc.ldap_admin_groups.view_of(), identity.groups[j]) {
+                            return .Some(.Admin)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,193 @@
+/// HTTP/1.1 + optional TLS 1.3 Web UI server lifecycle, `acs.AuditSink` SQLite+SSE tee,
+/// and graceful shutdown ticker (`namespace acs.web`).
+namespace acs.web
+
+/// Immutable deployment metadata passed to the Web UI exchange layer (borrowing live handles
+/// separately so `main` retains ownership of `Runtime`, `Store`, and `AuthManager`).
+@derive(std.Eq, std.Show)
+pub struct Meta {
+    pub config_path: Option<str> = .None,
+    pub read_only: bool = false,
+    pub bind_label: str = "127.0.0.1:8080",
+    pub tls: bool = false,
+}
+
+/// Shareable `acs.AuditSink` layer that forwards every TACACS+ and system audit event to:
+/// 1. `acs.AuditSink.Live` (existing JSONL file + RFC 5424 Syslog outputs)
+/// 2. `Store.record_audit` (SQLite 3 WAL persistence + NAS hit counters)
+/// 3. `http.SseHub.publish("audit", ...)` (live browser SSE stream, called outside any mutex)
+pub layer WebAuditSink(store: Store): acs.AuditSink needs {
+    std.sys.Fs, std.sys.Net, std.sys.Stdio, http.SseHub
+} {
+    fn record(acct: acs.AccountingConfig, event: acs.AuditEvent) {
+        provide { acs.AuditSink.Live } {
+            acs.AuditSink.record(acct, event)
+        }
+        let row_id: i64 = match try store.record_audit(event) {
+            .Ok(id) => id,
+            .Err(e) => {
+                match try std.sys.Stdio.write_err_bytes("blood-acs: web audit store write failed: ${std.text.show(e)}\n") {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                0i64
+            },
+        }
+        let json_line: str = format_sse_audit_json(row_id, event)
+        let frame: http.SseFrame = http.SseFrame {
+            event: "audit",
+            id: std.text.show(row_id),
+            data: json_line,
+        }
+        let _ = http.SseHub.publish("audit", frame)
+    }
+}
+
+/// Encodes a live audit event plus its SQLite `id` for Server-Sent Events delivery.
+pub fn format_sse_audit_json(row_id: i64, event: acs.AuditEvent) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_i64("id", row_id)
+    w.field_str("ts", acs.format_unix_rfc3339(event.timestamp_unix))
+    w.field_i64("ts_unix", event.timestamp_unix)
+    w.field_str("kind", event.kind.label())
+    w.field_str("client_name", event.client_name)
+    w.field_str("client_ip", event.client_ip)
+    w.field_str("username", event.user)
+    w.field_str("port", event.port)
+    w.field_str("rem_addr", event.rem_addr)
+    w.field_str("service", event.service)
+    w.field_str("action", event.action)
+    w.field_str("status", event.status)
+    w.field_str("detail", event.detail)
+    w.key("args")
+    w.begin_array()
+    for i in 0..event.args.len() {
+        w.str(event.args[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Periodic `http.Ticker` that initiates graceful drain of the Web UI server as soon as
+/// `acs.Runtime.request_stop()` fires (e.g. on `SIGINT`/`SIGTERM`).
+pub layer WebStopTicker(rt: acs.Runtime): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if rt.should_stop() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+priv fn ipv4_to_u32(v4: std.sys.Ipv4Addr) -> u32 {
+    let o: [u8; 4] = v4.octets()
+    (o[0].to_u32() << 24u32) | (o[1].to_u32() << 16u32) | (o[2].to_u32() << 8u32) | o[3].to_u32()
+}
+
+/// Binds the Web UI TCP listener on `web_config.bind` (supporting both IPv4 and IPv6, plus
+/// ephemeral port `0` for tests).
+pub fn bind_web_server(
+    web_config: acs.WebConfig,
+) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { acs.Error } {
+    let port: u16 = web_config.bind.port()
+    match web_config.bind.ip() {
+        .V4(v4) => {
+            let server_config: http.ServerConfig = http.ServerConfig {
+                addr: ipv4_to_u32(v4),
+                port,
+                tick_ms: .Some(200u64),
+                drain_ms: 3000u64,
+            }
+            http.BoundServer.bind(move server_config) catch { e => fail .Io(e) }
+        },
+        .V6(_) => {
+            let fd: std.os.Fd = std.sys.Net.listen(web_config.bind, std.sys.ListenOptions { reuse_addr: true }) catch {
+                e => fail .Io(e)
+            }
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io(e)
+            }
+            let actual_port: u16 = if port == 0u16 {
+                match try std.sys.Net.local_port(fd) {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail .Io(e)
+                    },
+                }
+            } else {
+                port
+            }
+            let server_config: http.ServerConfig = http.ServerConfig {
+                addr: 0u32,
+                port: actual_port,
+                tick_ms: .Some(200u64),
+                drain_ms: 3000u64,
+            }
+            http.BoundServer.from_listener(
+                move fd,
+                http.BoundAddr.Tcp { addr: 0u32, port: actual_port },
+                move server_config,
+            )
+        },
+    }
+}
+
+/// Seeds revision #1 in SQLite `config_revisions` if the database has no revisions yet.
+pub fn seed_initial_revision(
+    store: Store,
+    rt: acs.Runtime,
+    config_path: Option<str>,
+    now_unix: i64,
+) needs { std.sys.Fs } fails { acs.Error } {
+    let existing: Vec<ConfigRevisionMeta> = store.list_revisions(1u64)?
+    if !existing.is_empty() { return }
+    let initial_toml: str = match config_path {
+        .Some(path) => {
+            let disk_opt: Option<str> = try std.sys.Fs.read_text(path)
+            match disk_opt {
+                .Some(text) => text,
+                .None => acs.render_config_toml(rt.snapshot_config()),
+            }
+        },
+        .None => acs.render_config_toml(rt.snapshot_config()),
+    }
+    let _ = store.save_revision(now_unix, "system", "Initial startup configuration", initial_toml)?
+}
+
+/// Runs a previously bound Web UI server until `rt.request_stop()` or `handle.shutdown()`.
+pub fn run_bound_web_server(
+    move bound: http.BoundServer,
+    rt: acs.Runtime,
+    store: Store,
+    auth: AuthManager,
+    web_config: acs.WebConfig,
+    meta: Meta,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
+    std.sys.Dns, std.sys.TlsRoots, acs.Directory, http.SseHub
+} fails { acs.Error } {
+    provide { WebExchange(rt, store, auth, meta), WebStopTicker(rt), http.WorkerLane.None, http.PipeLane.None } {
+        if web_config.tls {
+            let tls_srv: tls.TlsServer = match try acs.load_tls_server_from_pem(
+                web_config.cert_pem_path,
+                web_config.key_pem_path,
+            ) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    bound.close()
+                    fail e
+                },
+            }
+            bound.run_tls(move tls_srv) catch {
+                std.sys.IoError { .. } => fail .Config { detail: "web TLS server I/O error" },
+                _ => fail .Config { detail: "web TLS server route conflict" },
+            }
+        } else {
+            bound.run() catch {
+                std.sys.IoError { .. } => fail .Config { detail: "web HTTP server I/O error" },
+                _ => fail .Config { detail: "web HTTP server route conflict" },
+            }
+        }
+    }
+}

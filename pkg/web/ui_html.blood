@@ -1,0 +1,114 @@
+/// Embedded zero-build HTML shell for the blood-acs Web UI (`namespace acs.web`).
+namespace acs.web
+
+pub const UI_INDEX_HTML: str = "<!DOCTYPE html>
+<html lang=\"en\" data-theme=\"dark\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>blood-acs · TACACS+ &amp; LDAP Access Control</title>
+<link rel=\"stylesheet\" href=\"/assets/app.css\">
+</head>
+<body>
+<div id=\"login-view\" class=\"login-shell hidden\">
+  <div class=\"login-card\">
+    <div class=\"brand-header\">
+      <div class=\"brand-mark\" aria-hidden=\"true\">
+        <svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">
+          <path d=\"M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z\"/>
+          <path d=\"M9 12l2 2 4-4\"/>
+        </svg>
+      </div>
+      <div>
+        <h1>blood-acs</h1>
+        <p class=\"muted\">RFC 8907 / 9887 TACACS+ &amp; LDAP Console</p>
+      </div>
+    </div>
+    <form id=\"login-form\" class=\"stack\">
+      <label class=\"field\">
+        <span>Username</span>
+        <input id=\"login-user\" type=\"text\" autocomplete=\"username\" required autofocus placeholder=\"admin\">
+      </label>
+      <label class=\"field\">
+        <span>Password</span>
+        <input id=\"login-pass\" type=\"password\" autocomplete=\"current-password\" required placeholder=\"••••••••\">
+      </label>
+      <div id=\"login-error\" class=\"alert alert-danger hidden\"></div>
+      <button type=\"submit\" class=\"btn btn-primary btn-block\" id=\"login-btn\">Sign In</button>
+    </form>
+  </div>
+</div>
+
+<div id=\"app-view\" class=\"app-shell hidden\">
+  <aside class=\"sidebar\">
+    <div class=\"sidebar-brand\">
+      <div class=\"brand-mark small\" aria-hidden=\"true\">
+        <svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">
+          <path d=\"M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z\"/>
+          <path d=\"M9 12l2 2 4-4\"/>
+        </svg>
+      </div>
+      <div>
+        <div class=\"brand-title\">blood-acs</div>
+        <div class=\"brand-sub\" id=\"nav-version\">v0.1.0</div>
+      </div>
+    </div>
+
+    <nav class=\"nav-list\" id=\"nav-list\">
+      <button class=\"nav-item active\" data-view=\"dashboard\">Dashboard</button>
+      <button class=\"nav-item\" data-view=\"inventory\">NAS Inventory</button>
+      <button class=\"nav-item\" data-view=\"users\">Users &amp; LDAP</button>
+      <button class=\"nav-item\" data-view=\"policy\">RBAC &amp; Simulator</button>
+      <button class=\"nav-item\" data-view=\"audit\">Audit &amp; Accounting</button>
+      <button class=\"nav-item\" data-view=\"config\">Config &amp; Revisions</button>
+    </nav>
+
+    <div class=\"sidebar-footer\">
+      <div class=\"sse-status\">
+        <span class=\"dot\" id=\"sse-dot\"></span>
+        <span id=\"sse-label\">Stream offline</span>
+      </div>
+      <div class=\"user-pill\">
+        <div>
+          <div id=\"cur-user\" class=\"user-name\">-</div>
+          <div id=\"cur-role\" class=\"user-role\">-</div>
+        </div>
+        <button class=\"btn btn-ghost btn-sm\" id=\"theme-btn\" title=\"Toggle light/dark theme\">Theme</button>
+      </div>
+      <button class=\"btn btn-ghost btn-sm btn-block\" id=\"logout-btn\">Sign Out</button>
+    </div>
+  </aside>
+
+  <main class=\"main-area\">
+    <header class=\"topbar\">
+      <div>
+        <h2 id=\"view-title\">Dashboard</h2>
+        <div id=\"view-subtitle\" class=\"muted small-text\">Live TACACS+ telemetry and access control</div>
+      </div>
+      <div class=\"topbar-actions\">
+        <span id=\"readonly-badge\" class=\"badge badge-warn hidden\">READ-ONLY</span>
+        <span id=\"auditor-badge\" class=\"badge badge-info hidden\">AUDITOR</span>
+        <button class=\"btn btn-secondary btn-sm\" id=\"refresh-btn\">Refresh</button>
+      </div>
+    </header>
+
+    <div id=\"content\" class=\"content-body\"></div>
+  </main>
+</div>
+
+<div id=\"modal-backdrop\" class=\"modal-backdrop hidden\">
+  <div class=\"modal-panel\">
+    <div class=\"modal-header\">
+      <h3 id=\"modal-title\">Dialog</h3>
+      <button class=\"btn btn-ghost btn-sm\" id=\"modal-close\">Close</button>
+    </div>
+    <div id=\"modal-body\" class=\"modal-body\"></div>
+  </div>
+</div>
+
+<div id=\"toast-stack\" class=\"toast-stack\"></div>
+
+<script src=\"/assets/app.js\" defer></script>
+</body>
+</html>
+"

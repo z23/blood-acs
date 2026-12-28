@@ -1,0 +1,667 @@
+/// Unit and live loopback HTTP/SQLite integration tests for the embedded Web UI (`namespace acs.web`).
+namespace acs.web
+
+priv fn test_sample_config(read_only: bool) -> acs.Config {
+    acs.Config {
+        welcome_banner: "Welcome to test ACS",
+        reject_banner: "Access denied.",
+        listeners: [
+            acs.Listener {
+                name: "tacacs-tcp",
+                bind: std.sys.SocketAddr.localhost(49u16),
+                tls: false,
+                single_connect: true,
+            },
+        ],
+        clients: [
+            acs.NasClient {
+                name: "core-routers",
+                cidrs: [acs.Cidr { ip: .V4(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 0u8])), prefix_len: 8u8 }],
+                secret: "top-secret-shared-key",
+                single_connect: .Some(true),
+            },
+        ],
+        groups: [
+            acs.PolicyGroup {
+                name: "readonly",
+                priv_lvl: .Some(1u8),
+                default_cmd_permit: false,
+                services: [
+                    acs.ServiceRule {
+                        service: "shell",
+                        default_permit: true,
+                        set_attrs: [net.tacacs.AvPair { key: "priv-lvl", value: "1", mandatory: true }],
+                    },
+                ],
+                cmd_rules: [
+                    acs.CmdRule {
+                        cmd_pattern: "^show$$",
+                        arg_patterns: ["^ip route.*$$", "^version$$"],
+                        action: .Permit,
+                    },
+                ],
+            },
+            acs.PolicyGroup {
+                name: "netops",
+                parent_groups: ["readonly"],
+                priv_lvl: .Some(15u8),
+                default_cmd_permit: true,
+                services: [
+                    acs.ServiceRule {
+                        service: "shell",
+                        default_permit: true,
+                        set_attrs: [
+                            net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true },
+                            net.tacacs.AvPair { key: "role", value: "network-admin", mandatory: true },
+                        ],
+                    },
+                ],
+                cmd_rules: [
+                    acs.CmdRule {
+                        cmd_pattern: "^reload$$",
+                        action: .Deny,
+                        message: "change window required",
+                    },
+                ],
+            },
+        ],
+        users: [
+            acs.LocalUser {
+                username: "alice",
+                password: .Clear { value: "alice-pw" },
+                groups: ["netops"],
+                priv_lvl: .Some(15u8),
+            },
+            acs.LocalUser {
+                username: "bob",
+                password: .Clear { value: "bob-pw" },
+                groups: ["readonly"],
+            },
+        ],
+        web: .Some(acs.WebConfig {
+            enabled: true,
+            bind: std.sys.SocketAddr.localhost(0u16),
+            db_path: ":memory:",
+            read_only,
+            session_secret: "unit-test-web-secret",
+            session_ttl_secs: 3600u64,
+            admins: [
+                acs.WebAdmin {
+                    username: "admin",
+                    password: .Clear { value: "admin-secret" },
+                    role: .Admin,
+                },
+                acs.WebAdmin {
+                    username: "auditor",
+                    password: .Clear { value: "auditor-secret" },
+                    role: .Auditor,
+                },
+            ],
+        }),
+    }
+}
+
+priv fn str_contains_sub(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if hb.len() < nb.len() { return false }
+    for i in 0..(hb.len() - nb.len() + 1u64) {
+        if std.bytes.eq(hb[i..i + nb.len()], nb) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_cookie_pair(set_cookie_hdr: str) -> str {
+    let b: [u8] = set_cookie_hdr
+    let semi: u64 = std.bytes.find_byte(b, 0u64, b.len(), 0x3bu8)
+    set_cookie_hdr[0..semi].clone()
+}
+
+test "SQLite Store audit queries, SQLi safety, metrics, revisions, NAS meta, and CSV export" {
+    provide { std.sys.Host } {
+        let store: Store = Store.open(":memory:")?
+        defer store.close()
+
+        let id1: i64 = store.record_audit(acs.AuditEvent {
+            timestamp_unix: 1_700_000_100i64,
+            kind: .Authen,
+            client_name: "core-r1",
+            client_ip: "10.0.0.1",
+            user: "alice",
+            port: "vty0",
+            rem_addr: "192.0.2.10",
+            action: "login",
+            status: "pass",
+            detail: "local ok",
+        })?
+        assert id1 == 1i64
+
+        let _ = store.record_audit(acs.AuditEvent {
+            timestamp_unix: 1_700_000_200i64,
+            kind: .Authen,
+            client_name: "core-r1",
+            client_ip: "10.0.0.1",
+            user: "mallory",
+            action: "login",
+            status: "fail",
+            detail: "bad password",
+        })?
+
+        let _ = store.record_audit(acs.AuditEvent {
+            timestamp_unix: 1_700_000_300i64,
+            kind: .Author,
+            client_name: "core-r1",
+            client_ip: "10.0.0.1",
+            user: "alice",
+            service: "shell",
+            action: "cmd",
+            status: "pass_add",
+            detail: "show ip route, \"brief\"",
+            args: ["service=shell", "cmd=show", "cmd-arg=ip"],
+        })?
+
+        let _ = store.record_audit(acs.AuditEvent {
+            timestamp_unix: 1_700_000_400i64,
+            kind: .Acct,
+            client_name: "edge-sw2",
+            client_ip: "10.0.0.2",
+            user: "alice",
+            action: "stop",
+            status: "success",
+            detail: "elapsed=12s",
+        })?
+
+        // Parameterized filter queries and SQL injection resistance.
+        let p_alice: AuditPage = store.query_audit(AuditFilter { username: "alice", limit: 10u64 })?
+        assert p_alice.total == 3i64
+        assert p_alice.items.len() == 3u64
+        assert p_alice.items[0].kind == "acct"
+
+        let p_sqli: AuditPage = store.query_audit(AuditFilter { username: "alice' OR '1'='1", limit: 10u64 })?
+        assert p_sqli.total == 0i64
+        assert p_sqli.items.is_empty()
+
+        let p_search: AuditPage = store.query_audit(AuditFilter { search: "bad password", limit: 10u64 })?
+        assert p_search.total == 1i64
+        assert p_search.items[0].username == "mallory"
+
+        // Dashboard metrics aggregation.
+        let metrics: DashboardMetrics = store.dashboard_metrics(1_700_000_000i64)?
+        assert metrics.authen_pass == 1i64
+        assert metrics.authen_fail == 1i64
+        assert metrics.author_pass == 1i64
+        assert metrics.author_fail == 0i64
+        assert metrics.acct_total == 1i64
+        assert !metrics.top_clients.is_empty()
+        assert metrics.top_clients[0].label == "core-r1"
+        assert metrics.top_clients[0].count == 3i64
+
+        // NAS metadata preserves live hit counters across vendor/site/notes upserts.
+        store.upsert_nas_meta(NasMetaUpdate {
+            client_name: "core-r1",
+            vendor: "Cisco IOS-XE",
+            site: "syd-dc1",
+            notes: "Primary core router",
+        })?
+        let metas: Vec<NasMeta> = store.list_nas_meta()?
+        assert metas.len() == 2u64
+        assert metas[0].client_name == "core-r1"
+        assert metas[0].vendor == "Cisco IOS-XE"
+        assert metas[0].hit_count == 3i64
+        assert metas[0].last_seen_unix == 1_700_000_300i64
+
+        // Config revisions save, list, and fetch.
+        let r1: i64 = store.save_revision(1_700_000_500i64, "admin", "initial", "reject_banner = \"v1\"\n")?
+        let r2: i64 = store.save_revision(1_700_000_600i64, "admin", "update", "reject_banner = \"v2\"\n")?
+        let rlist: Vec<ConfigRevisionMeta> = store.list_revisions(10u64)?
+        assert rlist.len() == 2u64
+        assert rlist[0].id == r2
+        assert rlist[1].id == r1
+        let got_r1: Option<ConfigRevision> = store.get_revision(r1)?
+        assert got_r1 is .Some(rev) && rev.toml_text == "reject_banner = \"v1\"\n"
+
+        // RFC 4180 CSV export quoting.
+        let csv: str = format_audit_csv(p_alice.items.view_of())
+        assert str_contains_sub(csv, "id,timestamp,kind,client")
+        assert str_contains_sub(csv, "\"show ip route, \"\"brief\"\"\"")
+    }
+}
+
+test "render_config_toml round-trips complete Config cleanly through parse_config" {
+    provide { std.sys.Host } {
+        let orig: acs.Config = test_sample_config(false)
+        let rendered: str = acs.render_config_toml(orig)
+        let reparsed: acs.Config = acs.parse_config(rendered)?
+        assert reparsed == orig
+    }
+}
+
+test "AuthManager signed session cookies, expiry, CSRF verification, and login lockout" {
+    provide { std.sys.Host, acs.Directory.Disabled } {
+        let sample: acs.Config = test_sample_config(false)
+        let .Some(wc) = sample.web else { fail acs.Error.Config { detail: "missing web config" } }
+        let auth: AuthManager = AuthManager.new(wc)?
+        defer auth.close()
+
+        assert authenticate_web_login(sample, "admin", "admin-secret") == .Some(.Admin)
+        assert authenticate_web_login(sample, "auditor", "auditor-secret") == .Some(.Auditor)
+        assert authenticate_web_login(sample, "admin", "wrong") == .None
+
+        let now: i64 = 1_700_000_000i64
+        let (sess, set_cookie): (Session, str) = auth.issue_session("admin", .Admin, now)?
+        assert str_contains_sub(set_cookie, "HttpOnly")
+        assert str_contains_sub(set_cookie, "SameSite=Strict")
+
+        let cookie_pair: str = extract_cookie_pair(set_cookie)
+        let verified: Option<Session> = auth.verify_cookie_header(.Some(cookie_pair.clone()), now + 10i64)
+        assert verified == .Some(sess.clone())
+        // Expired cookie rejected.
+        assert auth.verify_cookie_header(.Some(cookie_pair.clone()), now + 4000i64) == .None
+        // Tampered cookie rejected.
+        assert auth.verify_cookie_header(.Some("${cookie_pair}x"), now + 10i64) == .None
+
+        assert verify_csrf_token(sess, .Some(sess.csrf.clone()))
+        assert !verify_csrf_token(sess, .Some("wrong-token"))
+        assert !verify_csrf_token(sess, .None)
+
+        // Brute-force lockout kicks in on attempt #5.
+        for _ in 0..4u64 {
+            let _ = auth.record_failure("admin", now)
+            assert auth.check_lockout("admin", now) == .None
+        }
+        let _ = auth.record_failure("admin", now)
+        assert auth.check_lockout("admin", now) is .Some(rem) && rem > 0i64
+        auth.clear_failures("admin")
+        assert auth.check_lockout("admin", now) == .None
+    }
+}
+
+priv fn wait_server_ready(handle: http.ServerHandle) needs { std.sys.Clock } {
+    for _ in 0..200u64 {
+        if handle.is_ready() || handle.is_done() { return }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn run_live_web_client_checks(
+    base: str,
+    rt: acs.Runtime,
+) needs { http.Client } fails { http.ClientError } {
+    // 1. Embedded SPA static assets + security headers.
+    let r_idx: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/"))?
+    assert r_idx.status == 200u16
+    assert r_idx.header("X-Frame-Options") == .Some("DENY")
+    assert r_idx.header("X-Content-Type-Options") == .Some("nosniff")
+    let idx_text: str = r_idx.text()?
+    assert str_contains_sub(idx_text, "blood-acs")
+
+    let r_css: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/assets/app.css"))?
+    assert r_css.status == 200u16
+    let r_js: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/assets/app.js"))?
+    assert r_js.status == 200u16
+
+    // 2. Public health vs unauthenticated 401 on protected endpoint.
+    let r_health: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/api/v1/health"))?
+    assert r_health.status == 200u16
+    assert str_contains_sub(r_health.text()?, "\"status\":\"ok\"")
+
+    let r_unauth: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/api/v1/dashboard"))?
+    assert r_unauth.status == 401u16
+
+    // 3. Wrong password returns 401; auditor login succeeds and enforces RBAC.
+    let bad_login: http.ClientResponse = http.Client.execute(
+        http.ClientRequest.post("${base}/api/v1/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"nope\"}"),
+    )?
+    assert bad_login.status == 401u16
+
+    let aud_login: http.ClientResponse = http.Client.execute(
+        http.ClientRequest.post("${base}/api/v1/auth/login").with_json_body("{\"username\":\"auditor\",\"password\":\"auditor-secret\"}"),
+    )?
+    assert aud_login.status == 200u16
+    let .Some(aud_sc) = aud_login.header("Set-Cookie") else { assert false; return }
+    let aud_cookie: str = extract_cookie_pair(aud_sc)
+    let aud_json: std.json.Value = match try std.json.Value.parse(aud_login.text()?) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let aud_csrf: str = match aud_json.get_view("csrf") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    assert !aud_csrf.is_empty()
+
+    // Auditor can view dashboard and run Policy Simulator, but gets 403 on raw config and writes.
+    let req_dash: http.ClientRequest = match try http.ClientRequest.get("${base}/api/v1/dashboard").with_header("Cookie", aud_cookie) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r_dash: http.ClientResponse = http.Client.execute(req_dash)?
+    assert r_dash.status == 200u16
+    assert str_contains_sub(r_dash.text()?, "\"clients_count\":1")
+
+    let req_sim: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/policy/simulate")
+        .with_json_body("{\"username\":\"alice\",\"client_ip\":\"10.0.0.5\",\"cmd\":\"reload\"}")
+        .with_header("Cookie", aud_cookie)
+    {
+        .Ok(r) => match try r.with_header("X-CSRF-Token", aud_csrf) {
+            .Ok(r2) => r2,
+            .Err(_) => { assert false; return },
+        },
+        .Err(_) => { assert false; return },
+    }
+    let r_sim: http.ClientResponse = http.Client.execute(req_sim)?
+    assert r_sim.status == 200u16
+    let sim_txt: str = r_sim.text()?
+    assert str_contains_sub(sim_txt, "\"permitted\":false")
+    assert str_contains_sub(sim_txt, "change window required")
+
+    let req_aud_cfg: http.ClientRequest = match try http.ClientRequest.get("${base}/api/v1/config").with_header("Cookie", aud_cookie) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r_aud_cfg: http.ClientResponse = http.Client.execute(req_aud_cfg)?
+    assert r_aud_cfg.status == 403u16
+
+    // 4. Admin login: CSRF enforcement, NAS client CRUD, user creation, config validation, and rollback!
+    let adm_login: http.ClientResponse = http.Client.execute(
+        http.ClientRequest.post("${base}/api/v1/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin-secret\"}"),
+    )?
+    assert adm_login.status == 200u16
+    let .Some(adm_sc) = adm_login.header("Set-Cookie") else { assert false; return }
+    let adm_cookie: str = extract_cookie_pair(adm_sc)
+    let adm_json: std.json.Value = match try std.json.Value.parse(adm_login.text()?) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let adm_csrf: str = match adm_json.get_view("csrf") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+
+    // Missing CSRF header -> 403.
+    let req_no_csrf: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/clients")
+        .with_json_body("{\"name\":\"edge\",\"cidrs\":[\"192.0.2.0/24\"],\"secret\":\"s\"}")
+        .with_header("Cookie", adm_cookie)
+    {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert http.Client.execute(req_no_csrf)?.status == 403u16
+
+    // Add NAS client with valid CSRF -> 200 + live hot-reload + inventory hides secret!
+    let req_add_cli: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/clients")
+        .with_json_body("{\"name\":\"edge-sw\",\"cidrs\":[\"192.0.2.0/24\"],\"secret\":\"super-hidden-key\",\"vendor\":\"Arista\",\"site\":\"syd1\"}")
+        .with_header("Cookie", adm_cookie)
+    {
+        .Ok(r) => match try r.with_header("X-CSRF-Token", adm_csrf) {
+            .Ok(r2) => r2,
+            .Err(_) => { assert false; return },
+        },
+        .Err(_) => { assert false; return },
+    }
+    let r_add_cli: http.ClientResponse = http.Client.execute(req_add_cli)?
+    assert r_add_cli.status == 200u16
+    assert rt.snapshot_config().clients.len() == 2u64
+
+    let req_inv: http.ClientRequest = match try http.ClientRequest.get("${base}/api/v1/inventory").with_header("Cookie", adm_cookie) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let inv_txt: str = http.Client.execute(req_inv)?.text()?
+    assert str_contains_sub(inv_txt, "\"name\":\"edge-sw\"")
+    assert str_contains_sub(inv_txt, "\"vendor\":\"Arista\"")
+    assert !str_contains_sub(inv_txt, "super-hidden-key")
+
+    // Add local user hashed server-side with PBKDF2 -> live runtime immediately sees user.
+    let req_add_usr: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/users")
+        .with_json_body("{\"username\":\"charlie\",\"password_mode\":\"pbkdf2\",\"password_value\":\"charlie-pw\",\"groups\":[\"readonly\"]}")
+        .with_header("Cookie", adm_cookie)
+    {
+        .Ok(r) => match try r.with_header("X-CSRF-Token", adm_csrf) {
+            .Ok(r2) => r2,
+            .Err(_) => { assert false; return },
+        },
+        .Err(_) => { assert false; return },
+    }
+    assert http.Client.execute(req_add_usr)?.status == 200u16
+    assert rt.snapshot_config().users.len() == 3u64
+
+    // Validate broken TOML -> valid: false.
+    let req_val_bad: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/config/validate")
+        .with_json_body("{\"toml\":\"[broken\"}")
+        .with_header("Cookie", adm_cookie)
+    {
+        .Ok(r) => match try r.with_header("X-CSRF-Token", adm_csrf) {
+            .Ok(r2) => r2,
+            .Err(_) => { assert false; return },
+        },
+        .Err(_) => { assert false; return },
+    }
+    let val_txt: str = http.Client.execute(req_val_bad)?.text()?
+    assert str_contains_sub(val_txt, "\"valid\":false")
+
+    // Roll back to revision #1 -> restores initial 1 client and 2 users on live runtime!
+    let req_rb: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/config/revisions/1/rollback")
+        .with_json_body("{}")
+        .with_header("Cookie", adm_cookie)
+    {
+        .Ok(r) => match try r.with_header("X-CSRF-Token", adm_csrf) {
+            .Ok(r2) => r2,
+            .Err(_) => { assert false; return },
+        },
+        .Err(_) => { assert false; return },
+    }
+    let r_rb: http.ClientResponse = http.Client.execute(req_rb)?
+    assert r_rb.status == 200u16
+    assert rt.snapshot_config().clients.len() == 1u64
+    assert rt.snapshot_config().users.len() == 2u64
+
+    // Audit list and CSV export contain recorded events.
+    let req_csv: http.ClientRequest = match try http.ClientRequest.get("${base}/api/v1/audit/export.csv").with_header("Cookie", adm_cookie) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r_csv: http.ClientResponse = http.Client.execute(req_csv)?
+    assert r_csv.status == 200u16
+    assert str_contains_sub(r_csv.text()?, "config_apply")
+}
+
+priv fn run_live_web_scenario(
+    rt: acs.Runtime,
+    store: Store,
+    auth: AuthManager,
+    web_config: acs.WebConfig,
+    meta: Meta,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, acs.Directory, http.SseHub, http.Client
+} fails { acs.Error, http.ClientError } {
+    let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
+    defer handle.release()
+    let port: u16 = handle.port()
+    assert port > 0u16
+
+    let ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+    defer std.sync.Channel.close_drain<http.BoundServer>(move ch, |move b: http.BoundServer| -> () {
+        http.BoundServer.close(move b)
+    })
+    match ch.try_send(move bound) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => http.BoundServer.close(move item),
+                .Closed { item } => http.BoundServer.close(move item),
+            }
+            fail acs.Error.Config { detail: "channel send failed" }
+        },
+    }
+
+    let base: str = "http://127.0.0.1:${port}"
+    scope {
+        let srv_task = fork {
+            match try ch.recv() {
+                .Ok(b) => {
+                    let _ = match try run_bound_web_server(move b, rt, store, auth, web_config, meta) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        wait_server_ready(handle)
+        let client_res = try run_live_web_client_checks(base, rt)
+        rt.request_stop()
+        handle.shutdown()
+        let _ = std.tasks.Task.join(move srv_task)
+        client_res?
+    }
+}
+
+test "live loopback HTTP Web UI end-to-end auth, RBAC, CSRF, simulator, CRUD, hot-reload, rollback, and CSV" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        acs.Directory.Disabled,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), http.SseHubConfig {}),
+    } {
+        provide { std.sys.Env.Snapshot } {
+            let sample: acs.Config = test_sample_config(false)
+            let .Some(wc) = sample.web else { fail acs.Error.Config { detail: "missing web config" } }
+            let store: Store = Store.open(":memory:")?
+            defer store.close()
+            let auth: AuthManager = AuthManager.new(wc)?
+            defer auth.close()
+            let rt: acs.Runtime = acs.Runtime.new(sample)
+            defer rt.close()
+            rt.set_started_unix(1_700_000_000i64)
+            seed_initial_revision(store, rt, .None, 1_700_000_000i64)?
+
+            let meta: Meta = Meta { config_path: .None, read_only: false, bind_label: "127.0.0.1:0", tls: false }
+            run_live_web_scenario(rt, store, auth, wc, meta)?
+        }
+    }
+}
+
+priv fn run_readonly_checks(
+    rt: acs.Runtime,
+    store: Store,
+    auth: AuthManager,
+    web_config: acs.WebConfig,
+    meta: Meta,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, acs.Directory, http.SseHub, http.Client
+} fails { acs.Error, http.ClientError } {
+    let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
+    defer handle.release()
+    let port: u16 = handle.port()
+    let ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+    defer std.sync.Channel.close_drain<http.BoundServer>(move ch, |move b: http.BoundServer| -> () {
+        http.BoundServer.close(move b)
+    })
+    match ch.try_send(move bound) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => http.BoundServer.close(move item),
+                .Closed { item } => http.BoundServer.close(move item),
+            }
+            fail acs.Error.Config { detail: "channel send failed" }
+        },
+    }
+    let base: str = "http://127.0.0.1:${port}"
+    scope {
+        let srv_task = fork {
+            match try ch.recv() {
+                .Ok(b) => {
+                    let _ = match try run_bound_web_server(move b, rt, store, auth, web_config, meta) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        wait_server_ready(handle)
+        let res: Result<(), http.ClientError> = try {
+            let login: http.ClientResponse = http.Client.execute(
+                http.ClientRequest.post("${base}/api/v1/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin-secret\"}"),
+            )?
+            assert login.status == 200u16
+            let .Some(sc) = login.header("Set-Cookie") else { assert false; return }
+            let cookie: str = extract_cookie_pair(sc)
+            let parsed: std.json.Value = match try std.json.Value.parse(login.text()?) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            let csrf: str = match parsed.get_view("csrf") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            // Write rejected with 403 read_only even for Admin + valid CSRF!
+            let wreq: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/clients")
+                .with_json_body("{\"name\":\"ro-test\",\"cidrs\":[\"192.0.2.0/24\"],\"secret\":\"x\"}")
+                .with_header("Cookie", cookie)
+            {
+                .Ok(r) => match try r.with_header("X-CSRF-Token", csrf) {
+                    .Ok(r2) => r2,
+                    .Err(_) => { assert false; return },
+                },
+                .Err(_) => { assert false; return },
+            }
+            let wresp: http.ClientResponse = http.Client.execute(wreq)?
+            assert wresp.status == 403u16
+            assert str_contains_sub(wresp.text()?, "read_only")
+
+            // Policy simulator still succeeds in read-only mode.
+            let sreq: http.ClientRequest = match try http.ClientRequest.post("${base}/api/v1/policy/simulate")
+                .with_json_body("{\"username\":\"alice\",\"service\":\"shell\"}")
+                .with_header("Cookie", cookie)
+            {
+                .Ok(r) => match try r.with_header("X-CSRF-Token", csrf) {
+                    .Ok(r2) => r2,
+                    .Err(_) => { assert false; return },
+                },
+                .Err(_) => { assert false; return },
+            }
+            let sresp: http.ClientResponse = http.Client.execute(sreq)?
+            assert sresp.status == 200u16
+            assert str_contains_sub(sresp.text()?, "\"permitted\":true")
+        }
+        rt.request_stop()
+        handle.shutdown()
+        let _ = std.tasks.Task.join(move srv_task)
+        res?
+    }
+}
+
+test "Web UI read_only mode blocks mutations even for Admin while allowing Simulator" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        acs.Directory.Disabled,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9u8; 16]), http.SseHubConfig {}),
+    } {
+        provide { std.sys.Env.Snapshot } {
+            let sample: acs.Config = test_sample_config(true)
+            let .Some(wc) = sample.web else { fail acs.Error.Config { detail: "missing web config" } }
+            let store: Store = Store.open(":memory:")?
+            defer store.close()
+            let auth: AuthManager = AuthManager.new(wc)?
+            defer auth.close()
+            let rt: acs.Runtime = acs.Runtime.new(sample)
+            defer rt.close()
+
+            let meta: Meta = Meta { config_path: .None, read_only: true, bind_label: "127.0.0.1:0", tls: false }
+            run_readonly_checks(rt, store, auth, wc, meta)?
+        }
+    }
+}

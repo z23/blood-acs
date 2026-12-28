@@ -470,6 +470,59 @@ priv fn parse_accounting(doc: toml.Value) -> AccountingConfig fails { Error } {
     }
 }
 
+priv fn parse_web(doc: toml.Value) -> Option<WebConfig> needs { std.sys.Env } fails { Error } {
+    let .Some(t) = doc.get_table("web") else { return .None }
+    let enabled: bool = t.get_bool("enabled") ?? true
+    let bind: std.sys.SocketAddr = match t.get_str("bind") {
+        .Some(raw) => parse_socket_addr(raw)?,
+        .None => std.sys.SocketAddr.localhost(8080u16),
+    }
+    let tls_on: bool = t.get_bool("tls") ?? false
+    let cert_pem_path: str = t.get_str("cert_pem") ?? ""
+    let key_pem_path: str = t.get_str("key_pem") ?? ""
+    if enabled && tls_on && (cert_pem_path.is_empty() || key_pem_path.is_empty()) {
+        fail .Config { detail: "[web] with tls = true requires both 'cert_pem' and 'key_pem'" }
+    }
+    let session_secret: str = expand_env_vars(t.get_str("session_secret") ?? "")?
+    let session_ttl_secs: u64 = match t.get_int("session_ttl_secs") {
+        .Some(v) => parse_u64_pos(v, "web.session_ttl_secs")?,
+        .None => 28_800u64,
+    }
+    let admins: Vec<WebAdmin> = []
+    if t.get_array("admin") is .Some(aitems) {
+        for i in 0..aitems.len() {
+            let at: toml.Value = aitems[i]
+            let .Some(username) = at.get_str("username") else {
+                fail .Config { detail: "web.admin[${i}] missing 'username'" }
+            }
+            let pw_raw: str = expand_env_vars(at.get_str("password") ?? "deny")?
+            let password: PasswordSpec = parse_password_spec(pw_raw)?
+            let role_str: str = ascii_lower_str(at.get_str("role") ?? "admin")
+            let role: WebRole = if role_str == "admin" {
+                .Admin
+            } else if role_str == "auditor" || role_str == "readonly" {
+                .Auditor
+            } else {
+                fail .Config { detail: "web.admin[${i}] invalid role '${role_str}' (expected admin or auditor)" }
+            }
+            admins.push(WebAdmin { username, password, role })
+        }
+    }
+    .Some(WebConfig {
+        enabled,
+        bind,
+        tls: tls_on,
+        cert_pem_path,
+        key_pem_path,
+        db_path: t.get_str("db_path") ?? "/var/lib/blood-acs/acs.db",
+        read_only: t.get_bool("read_only") ?? false,
+        session_secret,
+        session_ttl_secs,
+        admins,
+        ldap_admin_groups: get_str_vec(t, "ldap_admin_groups")?,
+    })
+}
+
 priv fn parse_limits(doc: toml.Value) -> Limits fails { Error } {
     let .Some(t) = doc.get_table("limits") else { return Limits {} }
     let d: Limits = Limits {}
@@ -624,9 +677,26 @@ pub fn validate_config(config: Config) fails { Error } {
             }
         }
     }
+
+    // Validate optional [web] section.
+    if config.web is .Some(wcfg) && wcfg.enabled {
+        if wcfg.admins.is_empty() && wcfg.ldap_admin_groups.is_empty() {
+            fail .Config { detail: "[web] requires at least one [[web.admin]] or 'ldap_admin_groups' entry" }
+        }
+        if !wcfg.ldap_admin_groups.is_empty() && config.ldap is .None {
+            fail .Config { detail: "[web] specifies 'ldap_admin_groups' but [ldap] is not configured" }
+        }
+        for i in 0..wcfg.admins.len() {
+            for j in (i + 1u64)..wcfg.admins.len() {
+                if wcfg.admins[i].username == wcfg.admins[j].username {
+                    fail .Config { detail: "duplicate web.admin username '${wcfg.admins[i].username}'" }
+                }
+            }
+        }
+    }
 }
 
-/// Parses and validates a TACACS+ server TOML document from `text`.
+/// Parses and validates an Access Control Server TOML document from `text`.
 pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { Error } {
     let doc: toml.Value = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail .Toml { line, col, detail: msg }
@@ -639,6 +709,7 @@ pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { Error } {
         ldap: parse_ldap(doc)?,
         accounting: parse_accounting(doc)?,
         limits: parse_limits(doc)?,
+        web: parse_web(doc)?,
         welcome_banner: doc.get_str("welcome_banner") ?? "",
         reject_banner: doc.get_str("reject_banner") ?? "Authentication failed.",
     }

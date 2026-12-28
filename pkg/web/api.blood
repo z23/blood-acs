@@ -1,0 +1,2028 @@
+/// Embedded Web UI REST + SSE API exchange (`namespace acs.web`).
+///
+/// Serves the zero-build SPA assets (`/`, `/assets/app.css`, `/assets/app.js`) and all
+/// `/api/v1/*` management, simulator, audit, SSE, and config-revision endpoints over
+/// `http.Exchange` with signed cookies, CSRF checks, role enforcement, and read-only mode.
+namespace acs.web
+
+priv const ROUTE_INDEX: u32 = 1u32
+priv const ROUTE_CSS: u32 = 2u32
+priv const ROUTE_JS: u32 = 3u32
+
+priv const ROUTE_HEALTH: u32 = 10u32
+priv const ROUTE_LOGIN: u32 = 11u32
+priv const ROUTE_LOGOUT: u32 = 12u32
+priv const ROUTE_ME: u32 = 13u32
+
+priv const ROUTE_DASHBOARD: u32 = 20u32
+priv const ROUTE_AUDIT_LIST: u32 = 21u32
+priv const ROUTE_AUDIT_CSV: u32 = 22u32
+priv const ROUTE_AUDIT_STREAM: u32 = 23u32
+priv const ROUTE_INVENTORY: u32 = 24u32
+priv const ROUTE_USERS_LIST: u32 = 25u32
+priv const ROUTE_GROUPS_LIST: u32 = 26u32
+priv const ROUTE_CONFIG_GET: u32 = 27u32
+priv const ROUTE_REVISIONS_LIST: u32 = 28u32
+priv const ROUTE_REVISION_GET: u32 = 29u32
+
+priv const ROUTE_POLICY_SIM: u32 = 30u32
+priv const ROUTE_CLIENTS_UPSERT: u32 = 31u32
+priv const ROUTE_CLIENTS_DELETE: u32 = 32u32
+priv const ROUTE_INVENTORY_META: u32 = 33u32
+priv const ROUTE_USERS_UPSERT: u32 = 34u32
+priv const ROUTE_USERS_DELETE: u32 = 35u32
+priv const ROUTE_LDAP_CONFIG: u32 = 36u32
+priv const ROUTE_LDAP_TEST: u32 = 37u32
+priv const ROUTE_GROUPS_UPSERT: u32 = 38u32
+priv const ROUTE_GROUPS_DELETE: u32 = 39u32
+priv const ROUTE_CONFIG_VALIDATE: u32 = 40u32
+priv const ROUTE_CONFIG_APPLY: u32 = 41u32
+priv const ROUTE_REVISION_ROLLBACK: u32 = 42u32
+priv const ROUTE_HASH_PASSWORD: u32 = 43u32
+
+priv struct ConfigChange {
+    priv author: str,
+    priv comment: str,
+    priv toml_text: str,
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn json_resp(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn err_resp(status: u16, code: str, message: str) -> http.Response {
+    http.Response.error_json(status, code, message)
+}
+
+priv fn parse_json_body(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw: [u8] = req.body_bytes()
+    if raw.is_empty() {
+        return .Err(err_resp(400u16, "empty_body", "Request body must be a JSON object"))
+    }
+    match try std.json.Value.parse_bytes(raw) {
+        .Ok(v) => if v.is_object() {
+            .Ok(v)
+        } else {
+            .Err(err_resp(400u16, "invalid_json", "Expected JSON object body"))
+        },
+        .Err(_) => .Err(err_resp(400u16, "invalid_json", "Malformed JSON request body")),
+    }
+}
+
+priv fn j_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn j_opt_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+        .None => .None,
+    }
+}
+
+priv fn j_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn j_opt_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_bool() },
+        .None => .None,
+    }
+}
+
+priv fn j_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn j_opt_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_i64() },
+        .None => .None,
+    }
+}
+
+priv fn j_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn j_str_vec(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    let trimmed: str = std.text.trim_view(s).to_owned()
+                    if !trimmed.is_empty() {
+                        out.push(trimmed)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_i64_str(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 19u64 { return .None }
+    let neg: bool = b[0] == 0x2du8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    let acc: i64 = 0i64
+    for i in start..b.len() {
+        if b[i] < 0x30u8 || b[i] > 0x39u8 { return .None }
+        acc = acc * 10i64 + (b[i] - 0x30u8).to_i64()
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] < 0x30u8 || b[i] > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b[i] - 0x30u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_hhmm_minutes(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.len() != 5u64 || b[2] != 0x3au8 { return .None }
+    for idx in [0u64, 1u64, 3u64, 4u64] {
+        if b[idx] < 0x30u8 || b[idx] > 0x39u8 { return .None }
+    }
+    let hh: u16 = ((b[0] - 0x30u8).to_u16()) * 10u16 + (b[1] - 0x30u8).to_u16()
+    let mm: u16 = ((b[3] - 0x30u8).to_u16()) * 10u16 + (b[4] - 0x30u8).to_u16()
+    if hh == 24u16 && mm == 0u16 { return .Some(1440u16) }
+    if hh > 23u16 || mm > 59u16 { return .None }
+    .Some(hh * 60u16 + mm)
+}
+
+priv fn day_index_ci(tok: str) -> Option<u8> {
+    let low: str = ascii_lower_key(tok)
+    if low == "sun" || low == "sunday" { return .Some(0u8) }
+    if low == "mon" || low == "monday" { return .Some(1u8) }
+    if low == "tue" || low == "tuesday" { return .Some(2u8) }
+    if low == "wed" || low == "wednesday" { return .Some(3u8) }
+    if low == "thu" || low == "thursday" { return .Some(4u8) }
+    if low == "fri" || low == "friday" { return .Some(5u8) }
+    if low == "sat" || low == "saturday" { return .Some(6u8) }
+    .None
+}
+
+priv fn parse_days_spec(raw: str) -> Option<u8> {
+    let trimmed: str = std.text.trim_view(raw).to_owned()
+    if trimmed.is_empty() || trimmed == "*" || ascii_lower_key(trimmed) == "all" {
+        return .Some(0x7fu8)
+    }
+    let mask: u8 = 0u8
+    let b: [u8] = trimmed
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == 0x2cu8 {
+            let part: str = std.text.trim_view(trimmed[start..i]).to_owned()
+            if !part.is_empty() {
+                let pb: [u8] = part
+                let dash: u64 = std.bytes.find_byte(pb, 0u64, pb.len(), 0x2du8)
+                if dash < pb.len() {
+                    let .Some(d0) = day_index_ci(part[0..dash].clone()) else { return .None }
+                    let .Some(d1) = day_index_ci(part[dash + 1u64..pb.len()].clone()) else { return .None }
+                    let cur: u8 = d0
+                    for _ in 0..7u64 {
+                        mask = mask | (1u8 << cur)
+                        if cur == d1 { break }
+                        cur = (cur + 1u8) % 7u8
+                    }
+                } else {
+                    let .Some(d) = day_index_ci(part) else { return .None }
+                    mask = mask | (1u8 << d)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if mask == 0u8 { .None } else { .Some(mask) }
+}
+
+priv fn format_days_spec(mask: u8) -> str {
+    if mask == 0x7fu8 { return "*" }
+    if mask == 0x3eu8 { return "mon-fri" }
+    if mask == 0x41u8 { return "sun,sat" }
+    let names: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    let out: str = ""
+    for i in 0..7u8 {
+        if (mask & (1u8 << i)) != 0u8 {
+            if !out.is_empty() { out.push(",") }
+            out.push(names[i.to_u64()])
+        }
+    }
+    out
+}
+
+priv fn format_hhmm(mins: u16) -> str {
+    let hh: u8 = (mins / 60u16).to_u8()
+    let mm: u8 = (mins % 60u16).to_u8()
+    let out: str = ""
+    out.push_byte((0x30u8 + hh / 10u8) & 0x7fu8)
+    out.push_byte((0x30u8 + hh % 10u8) & 0x7fu8)
+    out.push(":")
+    out.push_byte((0x30u8 + mm / 10u8) & 0x7fu8)
+    out.push_byte((0x30u8 + mm % 10u8) & 0x7fu8)
+    out
+}
+
+priv fn write_stored_audit_obj(mut w: std.json.Writer, e: StoredAuditEvent) {
+    w.begin_object()
+    w.field_i64("id", e.id)
+    w.field_str("ts", acs.format_unix_rfc3339(e.ts_unix))
+    w.field_i64("ts_unix", e.ts_unix)
+    w.field_str("kind", e.kind)
+    w.field_str("client_name", e.client_name)
+    w.field_str("client_ip", e.client_ip)
+    w.field_str("username", e.username)
+    w.field_str("port", e.port)
+    w.field_str("rem_addr", e.rem_addr)
+    w.field_str("service", e.service)
+    w.field_str("action", e.action)
+    w.field_str("status", e.status)
+    w.field_str("detail", e.detail)
+    w.key("args")
+    match try w.raw(e.args_json) {
+        .Ok(_) => (),
+        .Err(_) => {
+            w.begin_array()
+            w.end_array()
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_buckets_array(mut w: std.json.Writer, buckets: [CountBucket]) {
+    w.begin_array()
+    for i in 0..buckets.len() {
+        w.begin_object()
+        w.field_str("label", buckets[i].label)
+        w.field_i64("count", buckets[i].count)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_str_array(mut w: std.json.Writer, items: [str]) {
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
+
+priv fn write_cidr_array(mut w: std.json.Writer, cidrs: [acs.Cidr]) {
+    w.begin_array()
+    for i in 0..cidrs.len() {
+        w.str(cidrs[i].text())
+    }
+    w.end_array()
+}
+
+priv fn atomic_write_config(path: str, toml_text: str) needs { std.sys.Fs } fails { acs.Error } {
+    let tmp_path: str = "${path}.tmp"
+    let payload: Vec<u8> = std.bytes.of_str(toml_text)
+    std.sys.Fs.write(tmp_path, payload) catch { e => fail .Io(e) }
+    std.sys.Fs.rename(tmp_path, path) catch { e => fail .Io(e) }
+}
+
+priv fn apply_toml_change(
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+    change: ConfigChange,
+) -> (i64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } fails { acs.Error } {
+    let parsed: acs.Config = acs.parse_config(change.toml_text)?
+    let now_unix: i64 = now_unix_secs()
+    if meta.config_path is .Some(path) {
+        atomic_write_config(path, change.toml_text)?
+    }
+    let rev_id: i64 = store.save_revision(now_unix, change.author, change.comment, change.toml_text)?
+    let reload_gen: u64 = rt.reload_config(parsed)
+    let ev: acs.AuditEvent = acs.AuditEvent {
+        timestamp_unix: now_unix,
+        kind: .System,
+        user: change.author.clone(),
+        action: "config_apply",
+        status: "pass",
+        detail: "rev #${rev_id}: ${change.comment}",
+    }
+    let row_id: i64 = match try store.record_audit(ev) {
+        .Ok(id) => id,
+        .Err(_) => 0i64,
+    }
+    let _ = http.SseHub.publish("audit", http.SseFrame {
+        event: "audit",
+        id: std.text.show(row_id),
+        data: format_sse_audit_json(row_id, ev),
+    })
+    (rev_id, reload_gen)
+}
+
+priv fn require_session(req: http.Request, auth: AuthManager, now_unix: i64) -> Result<Session, http.Response> {
+    match auth.verify_cookie_header(req.header("Cookie"), now_unix) {
+        .Some(sess) => .Ok(sess),
+        .None => .Err(err_resp(401u16, "unauthorized", "Authentication required")),
+    }
+}
+
+priv fn require_csrf(req: http.Request, sess: Session) -> Result<(), http.Response> {
+    if verify_csrf_token(sess, req.header("X-CSRF-Token")) {
+        .Ok(())
+    } else {
+        .Err(err_resp(403u16, "csrf_failed", "Missing or invalid X-CSRF-Token header"))
+    }
+}
+
+priv fn require_admin_write(req: http.Request, sess: Session, meta: Meta) -> Result<(), http.Response> {
+    require_csrf(req, sess)?
+    if !(sess.role is .Admin) {
+        return .Err(err_resp(403u16, "forbidden", "Admin role required"))
+    }
+    if meta.read_only {
+        return .Err(err_resp(403u16, "read_only", "Web UI is running in read-only mode"))
+    }
+    .Ok(())
+}
+
+priv fn parse_audit_filter(req: http.Request, default_limit: u64, max_limit: u64) -> AuditFilter {
+    let qbytes: [u8] = req.query()
+    let qstr: str = match try std.text.from_utf8_slice(qbytes) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let pairs: Vec<(str, str)> = http.Form.parse(qstr)
+    let limit_raw: u64 = match http.Form.get_cloned(pairs.view_of(), "limit") {
+        .Some(s) => parse_u64_str(s) ?? default_limit,
+        .None => default_limit,
+    }
+    let limit: u64 = if limit_raw == 0u64 { default_limit } else if limit_raw > max_limit { max_limit } else { limit_raw }
+    let offset: u64 = match http.Form.get_cloned(pairs.view_of(), "offset") {
+        .Some(s) => parse_u64_str(s) ?? 0u64,
+        .None => 0u64,
+    }
+    let since_unix: i64 = match http.Form.get_cloned(pairs.view_of(), "since") {
+        .Some(s) => parse_i64_str(s) ?? 0i64,
+        .None => 0i64,
+    }
+    let until_unix: i64 = match http.Form.get_cloned(pairs.view_of(), "until") {
+        .Some(s) => parse_i64_str(s) ?? 0i64,
+        .None => 0i64,
+    }
+    AuditFilter {
+        kind: http.Form.get_cloned(pairs.view_of(), "kind") ?? "",
+        status: http.Form.get_cloned(pairs.view_of(), "status") ?? "",
+        username: http.Form.get_cloned(pairs.view_of(), "user") ?? "",
+        client_name: http.Form.get_cloned(pairs.view_of(), "client") ?? "",
+        search: http.Form.get_cloned(pairs.view_of(), "q") ?? "",
+        since_unix,
+        until_unix,
+        limit,
+        offset,
+    }
+}
+
+priv fn handle_health(rt: acs.Runtime, meta: Meta) -> http.Response needs { std.sys.Clock } {
+    let st: acs.RuntimeStats = rt.stats_snapshot()
+    let now_unix: i64 = now_unix_secs()
+    let uptime: i64 = if st.started_unix > 0i64 && now_unix >= st.started_unix {
+        now_unix - st.started_unix
+    } else {
+        0i64
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.field_str("version", acs.SERVER_VERSION)
+    w.field_i64("uptime_secs", uptime)
+    w.field_bool("read_only", meta.read_only)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_login(
+    req: http.Request,
+    rt: acs.Runtime,
+    store: Store,
+    auth: AuthManager,
+    meta: Meta,
+) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs, acs.Directory, http.SseHub } {
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let username: str = std.text.trim_view(j_str(body, "username", "")).to_owned()
+    let password: str = j_str(body, "password", "")
+    if username.is_empty() || password.is_empty() {
+        return err_resp(400u16, "missing_credentials", "Username and password are required")
+    }
+    let now_unix: i64 = now_unix_secs()
+    if auth.check_lockout(username, now_unix) is .Some(rem) {
+        return err_resp(429u16, "account_locked", "Too many failed login attempts; retry in ${rem}s")
+    }
+    let config: acs.Config = rt.snapshot_config()
+    match authenticate_web_login(config, username, password) {
+        .Some(role) => {
+            auth.clear_failures(username)
+            let (sess, set_cookie): (Session, str) = match try auth.issue_session(username, role, now_unix) {
+                .Ok(pair) => pair,
+                .Err(e) => return err_resp(500u16, "session_error", std.text.show(e)),
+            }
+            let ev: acs.AuditEvent = acs.AuditEvent {
+                timestamp_unix: now_unix,
+                kind: .System,
+                user: username.clone(),
+                action: "web_login",
+                status: "pass",
+                detail: "role=${role.label()}",
+            }
+            let row_id: i64 = match try store.record_audit(ev) {
+                .Ok(id) => id,
+                .Err(_) => 0i64,
+            }
+            let _ = http.SseHub.publish("audit", http.SseFrame {
+                event: "audit",
+                id: std.text.show(row_id),
+                data: format_sse_audit_json(row_id, ev),
+            })
+            let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+            w.begin_object()
+            w.field_bool("authenticated", true)
+            w.field_str("user", sess.username)
+            w.field_str("role", sess.role.label())
+            w.field_str("csrf", sess.csrf)
+            w.field_bool("read_only", meta.read_only)
+            w.end_object()
+            json_resp(200u16, w.finish()).with_added_header("Set-Cookie", set_cookie)
+        },
+        .None => {
+            let fails: u64 = auth.record_failure(username, now_unix)
+            let ev: acs.AuditEvent = acs.AuditEvent {
+                timestamp_unix: now_unix,
+                kind: .System,
+                user: username.clone(),
+                action: "web_login",
+                status: "fail",
+                detail: "invalid credentials (attempt ${fails}/${MAX_FAILED_LOGINS})",
+            }
+            let row_id: i64 = match try store.record_audit(ev) {
+                .Ok(id) => id,
+                .Err(_) => 0i64,
+            }
+            let _ = http.SseHub.publish("audit", http.SseFrame {
+                event: "audit",
+                id: std.text.show(row_id),
+                data: format_sse_audit_json(row_id, ev),
+            })
+            err_resp(401u16, "invalid_credentials", "Invalid username or password")
+        },
+    }
+}
+
+priv fn handle_logout(req: http.Request, auth: AuthManager, now_unix: i64) -> http.Response {
+    let sess: Session = match require_session(req, auth, now_unix) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    if require_csrf(req, sess) is .Err(r) { return r }
+    json_resp(200u16, "{\"ok\":true}").with_added_header("Set-Cookie", auth.clear_cookie_header())
+}
+
+priv fn handle_me(req: http.Request, auth: AuthManager, meta: Meta, now_unix: i64) -> http.Response {
+    let sess: Session = match require_session(req, auth, now_unix) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_bool("authenticated", true)
+    w.field_str("user", sess.username)
+    w.field_str("role", sess.role.label())
+    w.field_str("csrf", sess.csrf)
+    w.field_bool("read_only", meta.read_only)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_dashboard(
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+    now_unix: i64,
+) -> http.Response needs { std.sys.Fs } {
+    let stats: acs.RuntimeStats = rt.stats_snapshot()
+    let config: acs.Config = rt.snapshot_config()
+    let since_24h: i64 = if now_unix > 86_400i64 { now_unix - 86_400i64 } else { 0i64 }
+    let metrics: DashboardMetrics = match try store.dashboard_metrics(since_24h) {
+        .Ok(m) => m,
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let uptime: i64 = if stats.started_unix > 0i64 && now_unix >= stats.started_unix {
+        now_unix - stats.started_unix
+    } else {
+        0i64
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("version", acs.SERVER_VERSION)
+    w.field_i64("uptime_secs", uptime)
+    w.field_i64("started_unix", stats.started_unix)
+    w.field_u64("active_conns", stats.active_conns)
+    w.field_u64("reload_count", stats.reload_count)
+    w.field_u64("listeners_count", stats.listeners_count)
+    w.field_u64("clients_count", stats.clients_count)
+    w.field_u64("users_count", stats.users_count)
+    w.field_u64("groups_count", stats.groups_count)
+    w.field_bool("ldap_configured", config.ldap is .Some(_))
+    w.field_bool("read_only", meta.read_only)
+    w.field_str("web_bind", meta.bind_label)
+    w.field_bool("web_tls", meta.tls)
+    w.field_i64("authen_pass_24h", metrics.authen_pass)
+    w.field_i64("authen_fail_24h", metrics.authen_fail)
+    w.field_i64("author_pass_24h", metrics.author_pass)
+    w.field_i64("author_fail_24h", metrics.author_fail)
+    w.field_i64("acct_total_24h", metrics.acct_total)
+    w.key("listeners")
+    w.begin_array()
+    for i in 0..config.listeners.len() {
+        let l: acs.Listener = config.listeners[i]
+        w.begin_object()
+        w.field_str("name", l.name)
+        w.field_str("bind", l.bind.text())
+        w.field_bool("tls", l.tls)
+        w.field_bool("single_connect", l.single_connect)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("top_clients")
+    write_buckets_array(mut w, metrics.top_clients.view_of())
+    w.key("top_users")
+    write_buckets_array(mut w, metrics.top_users.view_of())
+    w.key("top_denied")
+    write_buckets_array(mut w, metrics.top_denied.view_of())
+    w.key("recent")
+    w.begin_array()
+    for i in 0..metrics.recent.len() {
+        write_stored_audit_obj(mut w, metrics.recent[i])
+    }
+    w.end_array()
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_audit_list(req: http.Request, store: Store) -> http.Response needs { std.sys.Fs } {
+    let filter: AuditFilter = parse_audit_filter(req, 100u64, 500u64)
+    let page: AuditPage = match try store.query_audit(filter) {
+        .Ok(p) => p,
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_i64("total", page.total)
+    w.field_u64("limit", filter.limit)
+    w.field_u64("offset", filter.offset)
+    w.key("items")
+    w.begin_array()
+    for i in 0..page.items.len() {
+        write_stored_audit_obj(mut w, page.items[i])
+    }
+    w.end_array()
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_audit_csv(req: http.Request, store: Store) -> http.Response needs { std.sys.Fs } {
+    let filter: AuditFilter = parse_audit_filter(req, 500u64, 500u64)
+    let page: AuditPage = match try store.query_audit(filter) {
+        .Ok(p) => p,
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let csv: str = format_audit_csv(page.items.view_of())
+    http.Response.text(200u16, move csv)
+        .with_content_type("text/csv; charset=utf-8")
+        .with_header("Content-Disposition", "attachment; filename=\"blood-acs-audit.csv\"")
+}
+
+priv fn find_nas_meta(metas: [NasMeta], name: str) -> Option<NasMeta> {
+    for i in 0..metas.len() {
+        if metas[i].client_name == name {
+            return .Some(metas[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_inventory_get(rt: acs.Runtime, store: Store) -> http.Response needs { std.sys.Fs } {
+    let config: acs.Config = rt.snapshot_config()
+    let metas: Vec<NasMeta> = match try store.list_nas_meta() {
+        .Ok(m) => m,
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.key("clients")
+    w.begin_array()
+    for i in 0..config.clients.len() {
+        let c: acs.NasClient = config.clients[i]
+        let m: NasMeta = find_nas_meta(metas.view_of(), c.name) ?? NasMeta { client_name: c.name.clone() }
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.key("cidrs")
+        write_cidr_array(mut w, c.cidrs.view_of())
+        w.field_bool("secret_set", !c.secret.is_empty())
+        match c.single_connect {
+            .Some(v) => w.field_bool("single_connect", v),
+            .None => w.field_null("single_connect"),
+        }
+        w.field_str("welcome_banner", c.welcome_banner)
+        w.field_str("reject_banner", c.reject_banner)
+        w.field_str("vendor", m.vendor)
+        w.field_str("site", m.site)
+        w.field_str("notes", m.notes)
+        w.field_i64("last_seen_unix", m.last_seen_unix)
+        w.field_i64("hit_count", m.hit_count)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("listeners")
+    w.begin_array()
+    for i in 0..config.listeners.len() {
+        let l: acs.Listener = config.listeners[i]
+        w.begin_object()
+        w.field_str("name", l.name)
+        w.field_str("bind", l.bind.text())
+        w.field_bool("tls", l.tls)
+        w.field_bool("single_connect", l.single_connect)
+        w.field_bool("allow_unencrypted", l.allow_unencrypted)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_client_upsert(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let name: str = std.text.trim_view(j_str(body, "name", "")).to_owned()
+    if name.is_empty() {
+        return err_resp(400u16, "bad_request", "Client name is required")
+    }
+    let cidr_strs: Vec<str> = j_str_vec(body, "cidrs")
+    if cidr_strs.is_empty() {
+        return err_resp(400u16, "bad_request", "At least one CIDR is required")
+    }
+    let cidrs: Vec<acs.Cidr> = []
+    for i in 0..cidr_strs.len() {
+        match try acs.parse_cidr(cidr_strs[i]) {
+            .Ok(c) => cidrs.push(c),
+            .Err(e) => return err_resp(400u16, "bad_cidr", std.text.show(e)),
+        }
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let existing_idx: Option<u64> = for i in 0..next_config.clients.len() {
+        if next_config.clients[i].name == name { break .Some(i) }
+    } else {
+        .None
+    }
+    let secret_in: str = j_str(body, "secret", "")
+    let final_secret: str = if !secret_in.is_empty() {
+        secret_in
+    } else if existing_idx is .Some(idx) {
+        next_config.clients[idx].secret.clone()
+    } else {
+        ""
+    }
+    let nas: acs.NasClient = acs.NasClient {
+        name: name.clone(),
+        cidrs,
+        secret: final_secret,
+        single_connect: j_opt_bool(body, "single_connect"),
+        welcome_banner: j_str(body, "welcome_banner", ""),
+        reject_banner: j_str(body, "reject_banner", ""),
+    }
+    if existing_idx is .Some(idx) {
+        next_config.clients[idx] = nas
+    } else {
+        next_config.clients.push(nas)
+    }
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let action_verb: str = if existing_idx is .Some(_) { "Updated" } else { "Created" }
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "${action_verb} NAS client '${name}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    if body.get_view("vendor") is .Some(_) || body.get_view("site") is .Some(_) || body.get_view("notes") is .Some(_) {
+        let _ = match try store.upsert_nas_meta(NasMetaUpdate {
+            client_name: name.clone(),
+            vendor: j_str(body, "vendor", ""),
+            site: j_str(body, "site", ""),
+            notes: j_str(body, "notes", ""),
+        }) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_client_delete(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let .Some(name) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing client name")
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let kept: Vec<acs.NasClient> = []
+    let found: bool = false
+    for i in 0..next_config.clients.len() {
+        if next_config.clients[i].name == name {
+            found = true
+        } else {
+            kept.push(next_config.clients[i].clone())
+        }
+    }
+    if !found {
+        return err_resp(404u16, "not_found", "Client '${name}' not found")
+    }
+    next_config.clients = kept
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "Deleted NAS client '${name}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_inventory_meta_put(
+    req: http.Request,
+    sess: Session,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let .Some(name) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing client name")
+    }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if (try store.upsert_nas_meta(NasMetaUpdate {
+        client_name: name,
+        vendor: j_str(body, "vendor", ""),
+        site: j_str(body, "site", ""),
+        notes: j_str(body, "notes", ""),
+    })) is .Err(e) {
+        return err_resp(500u16, "store_error", std.text.show(e))
+    }
+    json_resp(200u16, "{\"ok\":true}")
+}
+
+priv fn ldap_tls_mode_label(m: net.ldap.TlsMode) -> str {
+    match m {
+        .Plain => "plain",
+        .StartTls => "starttls",
+        .Ldaps => "ldaps",
+    }
+}
+
+priv fn parse_ldap_tls_mode(s: str) -> net.ldap.TlsMode {
+    let low: str = ascii_lower_key(s)
+    if low == "plain" { return .Plain }
+    if low == "ldaps" { return .Ldaps }
+    .StartTls
+}
+
+priv fn handle_users_list(rt: acs.Runtime) -> http.Response {
+    let config: acs.Config = rt.snapshot_config()
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.key("users")
+    w.begin_array()
+    for i in 0..config.users.len() {
+        let u: acs.LocalUser = config.users[i]
+        w.begin_object()
+        w.field_str("username", u.username)
+        w.field_str("password_kind", u.password.kind_label())
+        w.field_bool("has_enable", u.enable_password is .Some(_))
+        w.key("groups")
+        write_str_array(mut w, u.groups.view_of())
+        match u.priv_lvl {
+            .Some(pl) => w.field_u64("priv_lvl", pl.to_u64()),
+            .None => w.field_null("priv_lvl"),
+        }
+        w.field_bool("disabled", u.disabled)
+        match u.expires_unix {
+            .Some(ex) => w.field_i64("expires_unix", ex),
+            .None => w.field_null("expires_unix"),
+        }
+        w.key("source_cidrs")
+        write_cidr_array(mut w, u.source_cidrs.view_of())
+        w.field_bool("default_service_permit", u.default_service_permit)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("ldap")
+    match config.ldap {
+        .None => {
+            w.begin_object()
+            w.field_bool("configured", false)
+            w.end_object()
+        },
+        .Some(lc) => {
+            w.begin_object()
+            w.field_bool("configured", true)
+            w.key("urls")
+            write_str_array(mut w, lc.urls.view_of())
+            w.field_str("tls_mode", ldap_tls_mode_label(lc.tls_mode))
+            w.field_str("ca_pem_path", lc.ca_pem_path ?? "")
+            w.field_u64("timeout_ms", lc.timeout_ms.to_u64())
+            w.field_str("bind_dn", lc.bind_dn)
+            w.field_bool("bind_password_set", !lc.bind_password.is_empty())
+            w.field_str("base_dn", lc.base_dn)
+            w.field_str("user_filter", lc.user_filter)
+            w.field_str("group_attr", lc.group_attr)
+            w.field_bool("ad_nested_groups", lc.ad_nested_groups)
+            w.field_str("group_base_dn", lc.group_base_dn ?? "")
+            w.field_str("group_filter", lc.group_filter ?? "")
+            w.field_bool("check_ad_uac", lc.check_ad_uac)
+            w.field_bool("allow_password_change", lc.allow_password_change)
+            w.field_u64("cache_ttl_secs", lc.cache_ttl_secs)
+            w.key("default_groups")
+            write_str_array(mut w, lc.default_groups.view_of())
+            w.key("group_map")
+            w.begin_array()
+            for j in 0..lc.group_map.len() {
+                w.begin_object()
+                w.field_str("ldap", lc.group_map[j].ldap_group)
+                w.field_str("group", lc.group_map[j].policy_group)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        },
+    }
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn resolve_password_input(
+    mode: str,
+    raw_value: str,
+    existing: Option<acs.PasswordSpec>,
+) -> Result<acs.PasswordSpec, acs.Error> needs { std.sys.Random } {
+    let low: str = ascii_lower_key(mode)
+    if low == "keep" || (low.is_empty() && raw_value.is_empty()) {
+        if existing is .Some(prev) { return .Ok(prev.clone()) }
+        return .Ok(.Deny)
+    }
+    if low == "ldap" { return .Ok(.Ldap) }
+    if low == "deny" { return .Ok(.Deny) }
+    if low == "clear" { return .Ok(.Clear { value: raw_value.clone() }) }
+    if low == "argon2id" {
+        if raw_value.is_empty() {
+            return .Err(.BadPasswordHash { detail: "password cannot be empty for argon2id" })
+        }
+        return match try acs.hash_argon2id_default(raw_value) {
+            .Ok(phc) => .Ok(.Argon2id { phc }),
+            .Err(e) => .Err(e),
+        }
+    }
+    if low == "pbkdf2" || low == "pbkdf2-sha256" {
+        if raw_value.is_empty() {
+            return .Err(.BadPasswordHash { detail: "password cannot be empty for pbkdf2" })
+        }
+        return match try acs.hash_pbkdf2_sha256_default(raw_value) {
+            .Ok(phc) => .Ok(.Pbkdf2Sha256 { phc }),
+            .Err(e) => .Err(e),
+        }
+    }
+    try acs.parse_password_spec(raw_value)
+}
+
+priv fn handle_user_upsert(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let username: str = std.text.trim_view(j_str(body, "username", "")).to_owned()
+    if username.is_empty() {
+        return err_resp(400u16, "bad_request", "Username is required")
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let existing_idx: Option<u64> = for i in 0..next_config.users.len() {
+        if next_config.users[i].username == username { break .Some(i) }
+    } else {
+        .None
+    }
+    let prev_pw: Option<acs.PasswordSpec> = match existing_idx {
+        .Some(idx) => .Some(next_config.users[idx].password.clone()),
+        .None => .None,
+    }
+    let prev_en: Option<acs.PasswordSpec> = match existing_idx {
+        .Some(idx) => next_config.users[idx].enable_password.clone(),
+        .None => .None,
+    }
+    let pw_mode: str = j_str(body, "password_mode", if existing_idx is .Some(_) { "keep" } else { "argon2id" })
+    let pw_val: str = j_str(body, "password_value", "")
+    let pw_spec: acs.PasswordSpec = match resolve_password_input(pw_mode, pw_val, prev_pw) {
+        .Ok(s) => s,
+        .Err(e) => return err_resp(400u16, "bad_password", std.text.show(e)),
+    }
+    let en_mode: str = j_str(body, "enable_mode", "keep")
+    let en_val: str = j_str(body, "enable_value", "")
+    let en_spec: Option<acs.PasswordSpec> = if ascii_lower_key(en_mode) == "none" {
+        .None
+    } else if ascii_lower_key(en_mode) == "keep" {
+        prev_en
+    } else {
+        match resolve_password_input(en_mode, en_val, prev_en) {
+            .Ok(s) => .Some(s),
+            .Err(e) => return err_resp(400u16, "bad_enable_password", std.text.show(e)),
+        }
+    }
+    let src_strs: Vec<str> = j_str_vec(body, "source_cidrs")
+    let source_cidrs: Vec<acs.Cidr> = []
+    for i in 0..src_strs.len() {
+        match try acs.parse_cidr(src_strs[i]) {
+            .Ok(c) => source_cidrs.push(c),
+            .Err(e) => return err_resp(400u16, "bad_cidr", std.text.show(e)),
+        }
+    }
+    let priv_lvl: Option<u8> = match j_opt_i64(body, "priv_lvl") {
+        .Some(n) => if n < 0i64 || n > 15i64 {
+            return err_resp(400u16, "bad_priv_lvl", "priv_lvl must be in 0..=15")
+        } else {
+            .Some(n.to_u8())
+        },
+        .None => .None,
+    }
+    let user: acs.LocalUser = acs.LocalUser {
+        username: username.clone(),
+        password: pw_spec,
+        enable_password: en_spec,
+        groups: j_str_vec(body, "groups"),
+        priv_lvl,
+        disabled: j_bool(body, "disabled", false),
+        expires_unix: j_opt_i64(body, "expires_unix"),
+        source_cidrs,
+        default_service_permit: j_bool(body, "default_service_permit", false),
+    }
+    if existing_idx is .Some(idx) {
+        next_config.users[idx] = user
+    } else {
+        next_config.users.push(user)
+    }
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let verb: str = if existing_idx is .Some(_) { "Updated" } else { "Created" }
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "${verb} local user '${username}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_user_delete(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let .Some(username) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing username")
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let kept: Vec<acs.LocalUser> = []
+    let found: bool = false
+    for i in 0..next_config.users.len() {
+        if next_config.users[i].username == username {
+            found = true
+        } else {
+            kept.push(next_config.users[i].clone())
+        }
+    }
+    if !found {
+        return err_resp(404u16, "not_found", "User '${username}' not found")
+    }
+    next_config.users = kept
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "Deleted local user '${username}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn parse_ldap_json(body: std.json.Value, existing: Option<acs.LdapConfig>) -> acs.LdapConfig {
+    let bind_pw_in: str = j_str(body, "bind_password", "")
+    let final_bind_pw: str = if !bind_pw_in.is_empty() {
+        bind_pw_in
+    } else if existing is .Some(prev) {
+        prev.bind_password.clone()
+    } else {
+        ""
+    }
+    let ca_raw: str = std.text.trim_view(j_str(body, "ca_pem_path", "")).to_owned()
+    let gb_raw: str = std.text.trim_view(j_str(body, "group_base_dn", "")).to_owned()
+    let gf_raw: str = std.text.trim_view(j_str(body, "group_filter", "")).to_owned()
+    let gmap: Vec<acs.GroupMapping> = []
+    if body.get_view("group_map") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                let lg: str = std.text.trim_view(j_str(item, "ldap", "")).to_owned()
+                let pg: str = std.text.trim_view(j_str(item, "group", "")).to_owned()
+                if !lg.is_empty() && !pg.is_empty() {
+                    gmap.push(acs.GroupMapping { ldap_group: lg, policy_group: pg })
+                }
+            }
+        }
+    }
+    acs.LdapConfig {
+        urls: j_str_vec(body, "urls"),
+        tls_mode: parse_ldap_tls_mode(j_str(body, "tls_mode", "starttls")),
+        ca_pem_path: if ca_raw.is_empty() { .None } else { .Some(ca_raw) },
+        timeout_ms: j_u64(body, "timeout_ms", 5000u64).to_u32(),
+        bind_dn: j_str(body, "bind_dn", ""),
+        bind_password: final_bind_pw,
+        base_dn: j_str(body, "base_dn", ""),
+        user_filter: j_str(body, "user_filter", "(uid={user})"),
+        group_attr: j_str(body, "group_attr", "memberOf"),
+        ad_nested_groups: j_bool(body, "ad_nested_groups", false),
+        group_base_dn: if gb_raw.is_empty() { .None } else { .Some(gb_raw) },
+        group_filter: if gf_raw.is_empty() { .None } else { .Some(gf_raw) },
+        group_map: gmap,
+        default_groups: j_str_vec(body, "default_groups"),
+        check_ad_uac: j_bool(body, "check_ad_uac", true),
+        allow_password_change: j_bool(body, "allow_password_change", false),
+        cache_ttl_secs: j_u64(body, "cache_ttl_secs", acs.DEFAULT_GROUP_CACHE_TTL_SECS),
+    }
+}
+
+priv fn handle_ldap_config_save(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let configured: bool = j_bool(body, "configured", true)
+    if !configured {
+        next_config.ldap = .None
+    } else {
+        let lc: acs.LdapConfig = parse_ldap_json(body, next_config.ldap)
+        next_config.ldap = .Some(lc)
+    }
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let comment: str = if configured { "Updated [ldap] configuration" } else { "Disabled [ldap] backend" }
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment,
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_ldap_test(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+) -> http.Response needs {
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+} {
+    if require_csrf(req, sess) is .Err(r) { return r }
+    if !(sess.role is .Admin) {
+        return err_resp(403u16, "forbidden", "Admin role required to test LDAP connectivity")
+    }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let live_config: acs.Config = rt.snapshot_config()
+    let test_username: str = std.text.trim_view(j_str(body, "test_username", "")).to_owned()
+    let ldap_to_probe: acs.LdapConfig = if body.get_view("urls") is .Some(_) {
+        parse_ldap_json(body, live_config.ldap)
+    } else if live_config.ldap is .Some(lc) {
+        lc
+    } else {
+        return err_resp(400u16, "no_ldap", "No [ldap] backend configured or supplied")
+    }
+    if ldap_to_probe.urls.is_empty() {
+        return err_resp(400u16, "bad_request", "At least one LDAP URL is required")
+    }
+    let res: acs.LdapProbeResult = acs.probe_ldap_connection(ldap_to_probe, test_username)
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_bool("connected", res.connected)
+    w.field_bool("tls_active", res.tls_active)
+    w.field_bool("is_active_directory", res.is_active_directory)
+    w.field_bool("supports_start_tls", res.supports_start_tls)
+    w.field_bool("supports_paged_results", res.supports_paged_results)
+    w.field_bool("supports_password_modify", res.supports_password_modify)
+    w.field_str("default_naming_context", res.default_naming_context)
+    w.field_bool("service_bind_ok", res.service_bind_ok)
+    w.field_str("lookup_user", res.lookup_user)
+    w.field_bool("user_found", res.user_found)
+    w.field_str("user_dn", res.user_dn)
+    w.field_bool("user_disabled", res.user_disabled)
+    w.key("raw_groups")
+    write_str_array(mut w, res.raw_groups.view_of())
+    w.key("mapped_groups")
+    write_str_array(mut w, res.mapped_groups.view_of())
+    w.field_str("detail", res.detail)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_groups_list(rt: acs.Runtime) -> http.Response {
+    let config: acs.Config = rt.snapshot_config()
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.key("groups")
+    w.begin_array()
+    for i in 0..config.groups.len() {
+        let g: acs.PolicyGroup = config.groups[i]
+        w.begin_object()
+        w.field_str("name", g.name)
+        w.key("parents")
+        write_str_array(mut w, g.parent_groups.view_of())
+        match g.priv_lvl {
+            .Some(pl) => w.field_u64("priv_lvl", pl.to_u64()),
+            .None => w.field_null("priv_lvl"),
+        }
+        w.field_bool("has_enable", g.enable_password is .Some(_))
+        w.field_bool("default_cmd_permit", g.default_cmd_permit)
+        w.key("allowed_clients")
+        write_str_array(mut w, g.allowed_clients.view_of())
+        w.key("allowed_rem_cidrs")
+        write_cidr_array(mut w, g.allowed_rem_cidrs.view_of())
+        match g.time_window {
+            .Some(tw) => {
+                w.key("time_window")
+                w.begin_object()
+                w.field_str("days", format_days_spec(tw.days_mask))
+                w.field_str("start", format_hhmm(tw.start_minute))
+                w.field_str("end", format_hhmm(tw.end_minute))
+                w.end_object()
+            },
+            .None => w.field_null("time_window"),
+        }
+        w.key("services")
+        w.begin_array()
+        for j in 0..g.services.len() {
+            let sr: acs.ServiceRule = g.services[j]
+            w.begin_object()
+            w.field_str("name", sr.service)
+            w.field_str("protocol", sr.protocol ?? "")
+            w.field_bool("default_permit", sr.default_permit)
+            let fmt_set: Vec<str> = net.tacacs.format_av_pairs(sr.set_attrs)
+            w.key("set")
+            write_str_array(mut w, fmt_set.view_of())
+            w.end_object()
+        }
+        w.end_array()
+        w.key("cmd_rules")
+        w.begin_array()
+        for j in 0..g.cmd_rules.len() {
+            let cr: acs.CmdRule = g.cmd_rules[j]
+            w.begin_object()
+            w.field_str("cmd", cr.cmd_pattern)
+            w.key("args")
+            write_str_array(mut w, cr.arg_patterns.view_of())
+            w.field_str("action", match cr.action { .Permit => "permit", .Deny => "deny" })
+            w.field_str("message", cr.message)
+            let fmt_add: Vec<str> = net.tacacs.format_av_pairs(cr.add_attrs)
+            w.key("add")
+            write_str_array(mut w, fmt_add.view_of())
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_group_upsert(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let name: str = std.text.trim_view(j_str(body, "name", "")).to_owned()
+    if name.is_empty() {
+        return err_resp(400u16, "bad_request", "Group name is required")
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let existing_idx: Option<u64> = for i in 0..next_config.groups.len() {
+        if next_config.groups[i].name == name { break .Some(i) }
+    } else {
+        .None
+    }
+    let prev_en: Option<acs.PasswordSpec> = match existing_idx {
+        .Some(idx) => next_config.groups[idx].enable_password.clone(),
+        .None => .None,
+    }
+    let en_mode: str = j_str(body, "enable_mode", "keep")
+    let en_val: str = j_str(body, "enable_value", "")
+    let en_spec: Option<acs.PasswordSpec> = if ascii_lower_key(en_mode) == "none" {
+        .None
+    } else if ascii_lower_key(en_mode) == "keep" {
+        prev_en
+    } else {
+        match resolve_password_input(en_mode, en_val, prev_en) {
+            .Ok(s) => .Some(s),
+            .Err(e) => return err_resp(400u16, "bad_enable_password", std.text.show(e)),
+        }
+    }
+    let priv_lvl: Option<u8> = match j_opt_i64(body, "priv_lvl") {
+        .Some(n) => if n < 0i64 || n > 15i64 {
+            return err_resp(400u16, "bad_priv_lvl", "priv_lvl must be in 0..=15")
+        } else {
+            .Some(n.to_u8())
+        },
+        .None => .None,
+    }
+    let rem_strs: Vec<str> = j_str_vec(body, "allowed_rem_cidrs")
+    let rem_cidrs: Vec<acs.Cidr> = []
+    for i in 0..rem_strs.len() {
+        match try acs.parse_cidr(rem_strs[i]) {
+            .Ok(c) => rem_cidrs.push(c),
+            .Err(e) => return err_resp(400u16, "bad_cidr", std.text.show(e)),
+        }
+    }
+    let tw_opt: Option<acs.TimeWindow> = match body.get_view("time_window") {
+        .Some(twv) if twv.is_object() => {
+            let days_s: str = j_str(twv, "days", "*")
+            let start_s: str = j_str(twv, "start", "00:00")
+            let end_s: str = j_str(twv, "end", "24:00")
+            let .Some(mask) = parse_days_spec(days_s) else {
+                return err_resp(400u16, "bad_time_window", "Invalid time_window.days '${days_s}'")
+            }
+            let .Some(sm) = parse_hhmm_minutes(start_s) else {
+                return err_resp(400u16, "bad_time_window", "Invalid time_window.start '${start_s}'")
+            }
+            let .Some(em) = parse_hhmm_minutes(end_s) else {
+                return err_resp(400u16, "bad_time_window", "Invalid time_window.end '${end_s}'")
+            }
+            .Some(acs.TimeWindow { days_mask: mask, start_minute: sm, end_minute: em })
+        },
+        _ => .None,
+    }
+    let services: Vec<acs.ServiceRule> = []
+    if body.get_view("services") is .Some(sarr) {
+        for i in 0..sarr.len() {
+            if sarr.at_view(i) is .Some(sv) {
+                let sname: str = std.text.trim_view(j_str(sv, "name", "")).to_owned()
+                if sname.is_empty() { continue }
+                let proto_s: str = std.text.trim_view(j_str(sv, "protocol", "")).to_owned()
+                let set_strs: Vec<str> = j_str_vec(sv, "set")
+                let set_attrs: Vec<net.tacacs.AvPair> = match try net.tacacs.parse_av_pairs(set_strs) {
+                    .Ok(p) => p,
+                    .Err(e) => return err_resp(400u16, "bad_av_pair", std.text.show(e)),
+                }
+                services.push(acs.ServiceRule {
+                    service: sname,
+                    protocol: if proto_s.is_empty() { .None } else { .Some(proto_s) },
+                    default_permit: j_bool(sv, "default_permit", true),
+                    set_attrs,
+                })
+            }
+        }
+    }
+    let cmd_rules: Vec<acs.CmdRule> = []
+    if body.get_view("cmd_rules") is .Some(carr) {
+        for i in 0..carr.len() {
+            if carr.at_view(i) is .Some(cv) {
+                let cmd_pat: str = std.text.trim_view(j_str(cv, "cmd", "")).to_owned()
+                if cmd_pat.is_empty() { continue }
+                let act_s: str = ascii_lower_key(j_str(cv, "action", "permit"))
+                let action: acs.RuleAction = if act_s == "deny" { .Deny } else { .Permit }
+                let add_strs: Vec<str> = j_str_vec(cv, "add")
+                let add_attrs: Vec<net.tacacs.AvPair> = match try net.tacacs.parse_av_pairs(add_strs) {
+                    .Ok(p) => p,
+                    .Err(e) => return err_resp(400u16, "bad_av_pair", std.text.show(e)),
+                }
+                cmd_rules.push(acs.CmdRule {
+                    cmd_pattern: cmd_pat,
+                    arg_patterns: j_str_vec(cv, "args"),
+                    action,
+                    message: j_str(cv, "message", ""),
+                    add_attrs,
+                })
+            }
+        }
+    }
+    let group: acs.PolicyGroup = acs.PolicyGroup {
+        name: name.clone(),
+        parent_groups: j_str_vec(body, "parents"),
+        priv_lvl,
+        enable_password: en_spec,
+        services,
+        cmd_rules,
+        default_cmd_permit: j_bool(body, "default_cmd_permit", false),
+        allowed_clients: j_str_vec(body, "allowed_clients"),
+        allowed_rem_cidrs: rem_cidrs,
+        time_window: tw_opt,
+    }
+    if existing_idx is .Some(idx) {
+        next_config.groups[idx] = group
+    } else {
+        next_config.groups.push(group)
+    }
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let verb: str = if existing_idx is .Some(_) { "Updated" } else { "Created" }
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "${verb} policy group '${name}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_group_delete(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let .Some(name) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing group name")
+    }
+    let next_config: acs.Config = rt.snapshot_config()
+    let kept: Vec<acs.PolicyGroup> = []
+    let found: bool = false
+    for i in 0..next_config.groups.len() {
+        if next_config.groups[i].name == name {
+            found = true
+        } else {
+            kept.push(next_config.groups[i].clone())
+        }
+    }
+    if !found {
+        return err_resp(404u16, "not_found", "Group '${name}' not found")
+    }
+    next_config.groups = kept
+    if (try acs.validate_config(next_config)) is .Err(e) {
+        return err_resp(400u16, "validation_failed", std.text.show(e))
+    }
+    let toml_text: str = acs.render_config_toml(next_config)
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "Deleted policy group '${name}'",
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(500u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn author_status_label(st: net.tacacs.AuthorStatus) -> str {
+    match st {
+        .PassAdd => "pass_add",
+        .PassRepl => "pass_repl",
+        .Fail => "fail",
+        .Error => "error",
+        .Follow => "follow",
+        .Unknown(_) => "unknown",
+    }
+}
+
+priv fn handle_policy_simulate(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    now_unix: i64,
+) -> http.Response needs { acs.Directory } {
+    if require_csrf(req, sess) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let username: str = std.text.trim_view(j_str(body, "username", "")).to_owned()
+    let override_groups: Vec<str> = j_str_vec(body, "groups")
+    let sim_now: i64 = j_i64(body, "now_unix", now_unix)
+    let config: acs.Config = rt.snapshot_config()
+
+    let id_opt: Option<acs.AuthIdentity> = if !override_groups.is_empty() {
+        .Some(acs.AuthIdentity {
+            username: if username.is_empty() { "simulated-user" } else { username.clone() },
+            groups: override_groups,
+            backend: "override",
+        })
+    } else if !username.is_empty() {
+        rt.resolve_identity_cached(username, sim_now)
+    } else {
+        .None
+    }
+
+    let .Some(identity) = id_opt else {
+        let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+        w.begin_object()
+        w.field_bool("found_user", false)
+        w.field_str("status", "fail")
+        w.field_str("server_msg", "Unknown user '${username}' (not found in local config or LDAP)")
+        w.key("effective_groups")
+        w.begin_array()
+        w.end_array()
+        w.key("args")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return json_resp(200u16, w.finish())
+    }
+
+    let eff_idxs: Vec<u64> = acs.resolve_effective_groups(config, identity.groups.view_of())
+    let eff_names: Vec<str> = []
+    for i in 0..eff_idxs.len() {
+        eff_names.push(config.groups[eff_idxs[i]].name.clone())
+    }
+
+    let client_ip: str = std.text.trim_view(j_str(body, "client_ip", "")).to_owned()
+    let client_name_in: str = std.text.trim_view(j_str(body, "client_name", "")).to_owned()
+    let resolved_client: str = if !client_name_in.is_empty() {
+        client_name_in
+    } else if !client_ip.is_empty() {
+        match try std.sys.IpAddr.parse_bytes(client_ip) {
+            .Ok(ip) => match acs.match_client_for_ip(config.clients.view_of(), ip) {
+                .Some(idx) => config.clients[idx].name.clone(),
+                .None => "",
+            },
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+
+    let service: str = std.text.trim_view(j_str(body, "service", "shell")).to_owned()
+    let protocol: str = std.text.trim_view(j_str(body, "protocol", "")).to_owned()
+    let cmd: str = std.text.trim_view(j_str(body, "cmd", "")).to_owned()
+    let cmd_args: Vec<str> = j_str_vec(body, "cmd_args")
+    let raw_av: Vec<str> = j_str_vec(body, "av_pairs")
+
+    let req_args: Vec<str> = if !raw_av.is_empty() {
+        raw_av
+    } else if !cmd.is_empty() {
+        net.tacacs.shell_command_args(cmd, cmd_args)
+    } else {
+        let a: Vec<str> = ["service=${service}"]
+        if !protocol.is_empty() {
+            a.push("protocol=${protocol}")
+        }
+        if service == "shell" {
+            a.push("cmd=")
+        }
+        a
+    }
+
+    let pctx: acs.PolicyContext = acs.PolicyContext {
+        client_name: resolved_client.clone(),
+        client_ip,
+        rem_addr: std.text.trim_view(j_str(body, "rem_addr", "")).to_owned(),
+        now_unix: sim_now,
+    }
+    let resp: net.tacacs.AuthorResponse = acs.authorize_request(config, identity, pctx, net.tacacs.AuthorRequest {
+        user: identity.username.clone(),
+        args: req_args.clone(),
+    })
+
+    let w: std.json.Writer = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_bool("found_user", true)
+    w.field_str("username", identity.username)
+    w.field_str("backend", identity.backend)
+    w.field_str("resolved_client", resolved_client)
+    w.key("effective_groups")
+    write_str_array(mut w, eff_names.view_of())
+    w.key("request_args")
+    write_str_array(mut w, req_args.view_of())
+    w.field_str("status", author_status_label(resp.status))
+    w.field_bool("permitted", resp.status is .PassAdd || resp.status is .PassRepl)
+    w.field_str("server_msg", resp.server_msg)
+    w.field_str("data", resp.data)
+    w.key("args")
+    write_str_array(mut w, resp.args.view_of())
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_config_get(
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs } {
+    if !(sess.role is .Admin) {
+        return err_resp(403u16, "forbidden", "Admin role required to inspect raw configuration")
+    }
+    let stats: acs.RuntimeStats = rt.stats_snapshot()
+    let revs: Vec<ConfigRevisionMeta> = match try store.list_revisions(1u64) {
+        .Ok(r) => r,
+        .Err(_) => [],
+    }
+    let toml_text: str = if !revs.is_empty() {
+        match try store.get_revision(revs[0].id) {
+            .Ok(.Some(full)) => full.toml_text,
+            _ => acs.render_config_toml(rt.snapshot_config()),
+        }
+    } else {
+        acs.render_config_toml(rt.snapshot_config())
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(toml_text.len() + 192u64)
+    w.begin_object()
+    w.field_str("toml", toml_text)
+    w.field_bool("read_only", meta.read_only)
+    w.field_str("config_path", meta.config_path ?? "")
+    w.field_u64("reload_count", stats.reload_count)
+    if !revs.is_empty() {
+        w.field_i64("latest_revision_id", revs[0].id)
+    } else {
+        w.field_null("latest_revision_id")
+    }
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_config_validate(
+    req: http.Request,
+    sess: Session,
+) -> http.Response needs { std.sys.Env } {
+    if require_csrf(req, sess) is .Err(r) { return r }
+    if !(sess.role is .Admin) {
+        return err_resp(403u16, "forbidden", "Admin role required")
+    }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let toml_text: str = j_str(body, "toml", "")
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    match try acs.parse_config(toml_text) {
+        .Ok(parsed) => {
+            w.begin_object()
+            w.field_bool("valid", true)
+            w.field_str("error", "")
+            w.key("summary")
+            w.begin_object()
+            w.field_u64("listeners", parsed.listeners.len())
+            w.field_u64("clients", parsed.clients.len())
+            w.field_u64("users", parsed.users.len())
+            w.field_u64("groups", parsed.groups.len())
+            w.field_bool("ldap_configured", parsed.ldap is .Some(_))
+            w.end_object()
+            w.end_object()
+        },
+        .Err(e) => {
+            w.begin_object()
+            w.field_bool("valid", false)
+            w.field_str("error", std.text.show(e))
+            w.end_object()
+        },
+    }
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_config_apply(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let toml_text: str = j_str(body, "toml", "")
+    let comment_in: str = std.text.trim_view(j_str(body, "comment", "")).to_owned()
+    let comment: str = if comment_in.is_empty() { "Manual TOML edit via Web UI" } else { comment_in }
+    let (rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment,
+        toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(400u16, "apply_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("revision_id", rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_revisions_list(store: Store) -> http.Response needs { std.sys.Fs } {
+    let revs: Vec<ConfigRevisionMeta> = match try store.list_revisions(50u64) {
+        .Ok(r) => r,
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.key("revisions")
+    w.begin_array()
+    for i in 0..revs.len() {
+        let r: ConfigRevisionMeta = revs[i]
+        w.begin_object()
+        w.field_i64("id", r.id)
+        w.field_str("ts", acs.format_unix_rfc3339(r.ts_unix))
+        w.field_i64("ts_unix", r.ts_unix)
+        w.field_str("author", r.author)
+        w.field_str("comment", r.comment)
+        w.field_i64("size_bytes", r.size_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_revision_get(req: http.Request, sess: Session, store: Store) -> http.Response needs { std.sys.Fs } {
+    if !(sess.role is .Admin) {
+        return err_resp(403u16, "forbidden", "Admin role required to inspect revision TOML")
+    }
+    let .Some(id_str) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing revision ID")
+    }
+    let .Some(id) = parse_i64_str(id_str) else {
+        return err_resp(400u16, "bad_request", "Invalid revision ID")
+    }
+    match try store.get_revision(id) {
+        .Ok(.Some(rev)) => {
+            let w: std.json.Writer = std.json.Writer.with_capacity(rev.toml_text.len() + 192u64)
+            w.begin_object()
+            w.field_i64("id", rev.id)
+            w.field_str("ts", acs.format_unix_rfc3339(rev.ts_unix))
+            w.field_i64("ts_unix", rev.ts_unix)
+            w.field_str("author", rev.author)
+            w.field_str("comment", rev.comment)
+            w.field_str("toml", rev.toml_text)
+            w.end_object()
+            json_resp(200u16, w.finish())
+        },
+        .Ok(.None) => err_resp(404u16, "not_found", "Revision #${id} not found"),
+        .Err(e) => err_resp(500u16, "store_error", std.text.show(e)),
+    }
+}
+
+priv fn handle_revision_rollback(
+    req: http.Request,
+    sess: Session,
+    rt: acs.Runtime,
+    store: Store,
+    meta: Meta,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.SseHub } {
+    if require_admin_write(req, sess, meta) is .Err(r) { return r }
+    let .Some(id_str) = req.param(0u64) else {
+        return err_resp(400u16, "bad_request", "Missing revision ID")
+    }
+    let .Some(id) = parse_i64_str(id_str) else {
+        return err_resp(400u16, "bad_request", "Invalid revision ID")
+    }
+    let rev: ConfigRevision = match try store.get_revision(id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return err_resp(404u16, "not_found", "Revision #${id} not found"),
+        .Err(e) => return err_resp(500u16, "store_error", std.text.show(e)),
+    }
+    let (new_rev_id, reload_gen): (i64, u64) = match try apply_toml_change(rt, store, meta, ConfigChange {
+        author: sess.username.clone(),
+        comment: "Rollback to revision #${id}",
+        toml_text: rev.toml_text,
+    }) {
+        .Ok(pair) => pair,
+        .Err(e) => return err_resp(400u16, "rollback_failed", std.text.show(e)),
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("rolled_back_to", id)
+    w.field_i64("revision_id", new_rev_id)
+    w.field_u64("reload_count", reload_gen)
+    w.end_object()
+    json_resp(200u16, w.finish())
+}
+
+priv fn handle_hash_password(req: http.Request, sess: Session) -> http.Response needs { std.sys.Random } {
+    if require_csrf(req, sess) is .Err(r) { return r }
+    if !(sess.role is .Admin) {
+        return err_resp(403u16, "forbidden", "Admin role required")
+    }
+    let body: std.json.Value = match parse_json_body(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let password: str = j_str(body, "password", "")
+    if password.is_empty() {
+        return err_resp(400u16, "bad_request", "Password must not be empty")
+    }
+    let algo: str = ascii_lower_key(j_str(body, "algorithm", "argon2id"))
+    let hash_res: Result<str, acs.Error> = if algo == "pbkdf2" || algo == "pbkdf2-sha256" {
+        try acs.hash_pbkdf2_sha256_default(password)
+    } else {
+        try acs.hash_argon2id_default(password)
+    }
+    match hash_res {
+        .Ok(phc) => {
+            let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+            w.begin_object()
+            w.field_str("hash", phc)
+            w.end_object()
+            json_resp(200u16, w.finish())
+        },
+        .Err(e) => err_resp(500u16, "hash_failed", std.text.show(e)),
+    }
+}
+
+/// Complete `http.Exchange` layer serving the embedded Web UI SPA, REST API, and SSE stream.
+pub layer WebExchange(
+    rt: acs.Runtime,
+    store: Store,
+    auth: AuthManager,
+    meta: Meta,
+): http.Exchange needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+    std.sys.Dns, std.sys.TlsRoots, acs.Directory, http.SseHub
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_INDEX)?
+        b.add(http.Method.Get, "/assets/app.css", ROUTE_CSS)?
+        b.add(http.Method.Get, "/assets/app.js", ROUTE_JS)?
+
+        b.add(http.Method.Get, "/api/v1/health", ROUTE_HEALTH)?
+        b.add(http.Method.Post, "/api/v1/auth/login", ROUTE_LOGIN)?
+        b.add(http.Method.Post, "/api/v1/auth/logout", ROUTE_LOGOUT)?
+        b.add(http.Method.Get, "/api/v1/auth/me", ROUTE_ME)?
+
+        b.add(http.Method.Get, "/api/v1/dashboard", ROUTE_DASHBOARD)?
+        b.add(http.Method.Get, "/api/v1/audit", ROUTE_AUDIT_LIST)?
+        b.add(http.Method.Get, "/api/v1/audit/export.csv", ROUTE_AUDIT_CSV)?
+        b.add_stream(http.Method.Get, "/api/v1/audit/stream", ROUTE_AUDIT_STREAM)?
+        b.add(http.Method.Get, "/api/v1/inventory", ROUTE_INVENTORY)?
+        b.add(http.Method.Get, "/api/v1/users", ROUTE_USERS_LIST)?
+        b.add(http.Method.Get, "/api/v1/groups", ROUTE_GROUPS_LIST)?
+        b.add(http.Method.Get, "/api/v1/config", ROUTE_CONFIG_GET)?
+        b.add(http.Method.Get, "/api/v1/config/revisions", ROUTE_REVISIONS_LIST)?
+        b.add(http.Method.Get, "/api/v1/config/revisions/{id}", ROUTE_REVISION_GET)?
+
+        b.add(http.Method.Post, "/api/v1/policy/simulate", ROUTE_POLICY_SIM)?
+        b.add(http.Method.Post, "/api/v1/clients", ROUTE_CLIENTS_UPSERT)?
+        b.add(http.Method.Delete, "/api/v1/clients/{name}", ROUTE_CLIENTS_DELETE)?
+        b.add(http.Method.Put, "/api/v1/inventory/{name}/meta", ROUTE_INVENTORY_META)?
+        b.add(http.Method.Post, "/api/v1/users", ROUTE_USERS_UPSERT)?
+        b.add(http.Method.Delete, "/api/v1/users/{username}", ROUTE_USERS_DELETE)?
+        b.add(http.Method.Post, "/api/v1/ldap/config", ROUTE_LDAP_CONFIG)?
+        b.add(http.Method.Post, "/api/v1/ldap/test", ROUTE_LDAP_TEST)?
+        b.add(http.Method.Post, "/api/v1/groups", ROUTE_GROUPS_UPSERT)?
+        b.add(http.Method.Delete, "/api/v1/groups/{name}", ROUTE_GROUPS_DELETE)?
+        b.add(http.Method.Post, "/api/v1/config/validate", ROUTE_CONFIG_VALIDATE)?
+        b.add(http.Method.Post, "/api/v1/config/apply", ROUTE_CONFIG_APPLY)?
+        b.add(http.Method.Post, "/api/v1/config/revisions/{id}/rollback", ROUTE_REVISION_ROLLBACK)?
+        b.add(http.Method.Post, "/api/v1/tools/hash-password", ROUTE_HASH_PASSWORD)?
+    }
+
+    fn on_send(req_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = match try head.headers.set("X-Content-Type-Options", "nosniff") { .Ok(_) => (), .Err(_) => () }
+        let _ = match try head.headers.set("X-Frame-Options", "DENY") { .Ok(_) => (), .Err(_) => () }
+        let _ = match try head.headers.set("Referrer-Policy", "no-referrer") { .Ok(_) => (), .Err(_) => () }
+        let _ = match try head.headers.set(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        ) { .Ok(_) => (), .Err(_) => () }
+        if req_meta.route_id >= 10u32 && req_meta.route_id != ROUTE_AUDIT_STREAM {
+            let _ = match try head.headers.set("Cache-Control", "no-store") { .Ok(_) => (), .Err(_) => () }
+        }
+    }
+
+    fn on_close(req_meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if req_meta.route_id == ROUTE_AUDIT_STREAM {
+            http.SseHub.unsubscribe_all(req_meta.conn_id)
+        }
+    }
+
+    fn handle(req_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        if rid == ROUTE_INDEX {
+            return .Reply(http.Response.text(200u16, UI_INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"))
+        }
+        if rid == ROUTE_CSS {
+            return .Reply(http.Response.text(200u16, UI_APP_CSS.clone()).with_content_type("text/css; charset=utf-8"))
+        }
+        if rid == ROUTE_JS {
+            return .Reply(http.Response.text(200u16, UI_APP_JS.clone()).with_content_type("application/javascript; charset=utf-8"))
+        }
+        if rid == ROUTE_HEALTH {
+            return .Reply(handle_health(rt, meta))
+        }
+        if rid == ROUTE_LOGIN {
+            return .Reply(handle_login(req, rt, store, auth, meta))
+        }
+        let now_unix: i64 = now_unix_secs()
+        if rid == ROUTE_LOGOUT {
+            return .Reply(handle_logout(req, auth, now_unix))
+        }
+        if rid == ROUTE_ME {
+            return .Reply(handle_me(req, auth, meta, now_unix))
+        }
+
+        // Unmatched route handling (404 / 405).
+        if rid == http.NO_ROUTE {
+            if req_meta.match_status == 405u16 {
+                return .Reply(err_resp(405u16, "method_not_allowed", "Method not allowed"))
+            }
+            return .Reply(err_resp(404u16, "not_found", "Endpoint not found"))
+        }
+
+        let sess: Session = match require_session(req, auth, now_unix) {
+            .Ok(s) => s,
+            .Err(r) => return .Reply(r),
+        }
+
+        if rid == ROUTE_AUDIT_STREAM {
+            let subscribed: bool = http.SseHub.subscribe(req_meta.conn_id, "audit")
+            if !subscribed {
+                return .Reply(err_resp(503u16, "sse_unavailable", "Live audit stream is unavailable"))
+            }
+            return .Sse {
+                head: http.ResponseHead.sse(),
+                config: http.SseConfig { heartbeat_ms: 15_000u64 },
+            }
+        }
+
+        let resp: http.Response = match rid {
+            ROUTE_DASHBOARD => handle_dashboard(rt, store, meta, now_unix),
+            ROUTE_AUDIT_LIST => handle_audit_list(req, store),
+            ROUTE_AUDIT_CSV => handle_audit_csv(req, store),
+            ROUTE_INVENTORY => handle_inventory_get(rt, store),
+            ROUTE_USERS_LIST => handle_users_list(rt),
+            ROUTE_GROUPS_LIST => handle_groups_list(rt),
+            ROUTE_CONFIG_GET => handle_config_get(sess, rt, store, meta),
+            ROUTE_REVISIONS_LIST => handle_revisions_list(store),
+            ROUTE_REVISION_GET => handle_revision_get(req, sess, store),
+            ROUTE_POLICY_SIM => handle_policy_simulate(req, sess, rt, now_unix),
+            ROUTE_CLIENTS_UPSERT => handle_client_upsert(req, sess, rt, store, meta),
+            ROUTE_CLIENTS_DELETE => handle_client_delete(req, sess, rt, store, meta),
+            ROUTE_INVENTORY_META => handle_inventory_meta_put(req, sess, store, meta),
+            ROUTE_USERS_UPSERT => handle_user_upsert(req, sess, rt, store, meta),
+            ROUTE_USERS_DELETE => handle_user_delete(req, sess, rt, store, meta),
+            ROUTE_LDAP_CONFIG => handle_ldap_config_save(req, sess, rt, store, meta),
+            ROUTE_LDAP_TEST => handle_ldap_test(req, sess, rt),
+            ROUTE_GROUPS_UPSERT => handle_group_upsert(req, sess, rt, store, meta),
+            ROUTE_GROUPS_DELETE => handle_group_delete(req, sess, rt, store, meta),
+            ROUTE_CONFIG_VALIDATE => handle_config_validate(req, sess),
+            ROUTE_CONFIG_APPLY => handle_config_apply(req, sess, rt, store, meta),
+            ROUTE_REVISION_ROLLBACK => handle_revision_rollback(req, sess, rt, store, meta),
+            ROUTE_HASH_PASSWORD => handle_hash_password(req, sess),
+            _ => err_resp(404u16, "not_found", "Endpoint not found"),
+        }
+        .Reply(resp)
+    }
+}

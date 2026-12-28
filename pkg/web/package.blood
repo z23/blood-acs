@@ -1,0 +1,71 @@
+// Optional embedded Web UI, REST API, live SSE stream, and SQLite audit/revision store (`acs.web`).
+//
+// Zero C files, zero `std.Unsafe`, zero Node/npm build dependencies.
+// Only activated when `[web] enabled = true` or `--web-bind` is passed to `blood-acs`.
+Package {
+    name: "acs.web"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "acs"
+            source: .Path { path: "../acs" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "net.tacacs"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/tacacs"
+            }
+            caps: [.Net, .Random]
+        }
+        Dep {
+            name: "net.ldap"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/ldap"
+            }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep {
+            name: "net.syslog"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.7.0"
+                path: "pkg/syslog"
+            }
+            caps: [.Net]
+        }
+        Dep {
+            name: "bsqlite"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/bsqlite"
+            }
+            caps: [.Clock, .Fs, .Stdio]
+        }
+        Dep {
+            name: "http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "tls"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/tls"
+            }
+            caps: [.Fs]
+        }
+    ]
+}

@@ -12,13 +12,15 @@ USAGE:
   blood-acs --config <path>              Start the AAA server (SIGHUP reloads config)
   blood-acs --config <path> --check      Validate TOML config, regexes, CIDRs, hashes, and TLS PEMs
   blood-acs --hash-password <pw> [--algo argon2id|pbkdf2]
-                                         Generate a PHC password hash for [[user]] / [[group]]
+                                         Generate a PHC password hash for [[user]] / [[group]] / [[web.admin]]
   blood-acs --version                    Print version
   blood-acs --help                       Show this help
 
 OPTIONS:
   -c, --config <path>        Path to TOML configuration file
   -t, --check, --validate    Validate configuration and exit without binding sockets
+      --web-bind <addr>      Enable embedded Web UI and override [web].bind (e.g. 127.0.0.1:8080)
+      --web-readonly         Force embedded Web UI into read-only mode (GitOps)
       --hash-password <pw>   Hash a password using Argon2id (default) or PBKDF2-HMAC-SHA256
       --algo <name>          Hash algorithm for --hash-password: argon2id (default) | pbkdf2
   -v, --version              Print version
@@ -33,18 +35,175 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn run_web_and_tacacs_scoped(
+    move bound_web: http.BoundServer,
+    web_handle: http.ServerHandle,
+    rt: acs.Runtime,
+    store: acs.web.Store,
+    auth: acs.web.AuthManager,
+    web_config: acs.WebConfig,
+    web_meta: acs.web.Meta,
+    config_path: str,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
+    std.tasks.Tasks, acs.PeerLookup, acs.Directory, http.SseHub
+} {
+    provide { acs.web.WebAuditSink(store) } {
+        let web_err: Option<acs.Error> = .None
+        let tac_err: Option<acs.Error> = .None
+        let ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+        defer std.sync.Channel.close_drain<http.BoundServer>(move ch, |move b: http.BoundServer| -> () {
+            http.BoundServer.close(move b)
+        })
+        match ch.try_send(move bound_web) {
+            .Ok(_) => (),
+            .Err(err) => {
+                match move err {
+                    .Full { item } => http.BoundServer.close(move item),
+                    .Closed { item } => http.BoundServer.close(move item),
+                }
+                return EXIT_ERR
+            },
+        }
+        scope {
+            let web_task = fork {
+                provide { std.sys.Env.Snapshot } {
+                    match try ch.recv() {
+                        .Ok(b) => {
+                            let res = try acs.web.run_bound_web_server(
+                                move b,
+                                rt,
+                                store,
+                                auth,
+                                web_config,
+                                web_meta,
+                            )
+                            if res is .Err(e) {
+                                rt.request_stop()
+                                Option<acs.Error>.Some(e)
+                            } else {
+                                Option<acs.Error>.None
+                            }
+                        },
+                        .Err(_) => Option<acs.Error>.None,
+                    }
+                }
+            }
+            if (try acs.run_daemon_with_runtime(rt, .Some(config_path.clone()))) is .Err(e) {
+                tac_err = .Some(e)
+            }
+            rt.request_stop()
+            web_handle.shutdown()
+            web_err = match std.tasks.Task.join(move web_task) {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+        }
+        if tac_err is .Some(e) {
+            std.sys.Stdio.eprintln("blood-acs: TACACS+ server error: ${std.text.show(e)}")
+            return EXIT_ERR
+        }
+        if web_err is .Some(e) {
+            std.sys.Stdio.eprintln("blood-acs: Web UI server error: ${std.text.show(e)}")
+            return EXIT_ERR
+        }
+    }
+    EXIT_OK
+}
+
+priv fn run_with_web_ui(
+    config: acs.Config,
+    web_config: acs.WebConfig,
+    config_path: str,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
+    std.tasks.Tasks, acs.PeerLookup, acs.Directory
+} {
+    let store: acs.web.Store = match try acs.web.Store.open(web_config.db_path) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-acs: failed to open web SQLite store '${web_config.db_path}': ${std.text.show(e)}")
+            return EXIT_ERR
+        },
+    }
+    defer store.close()
+
+    let auth: acs.web.AuthManager = match try acs.web.AuthManager.new(web_config) {
+        .Ok(a) => a,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-acs: failed to initialize web auth manager: ${std.text.show(e)}")
+            return EXIT_ERR
+        },
+    }
+    defer auth.close()
+
+    let rt: acs.Runtime = acs.Runtime.new(config)
+    defer rt.close()
+
+    let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    rt.set_started_unix(now_unix)
+    if (try acs.web.seed_initial_revision(store, rt, .Some(config_path.clone()), now_unix)) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-acs: warning: initial config revision snapshot failed: ${std.text.show(e)}")
+    }
+
+    let sip_raw: Vec<u8> = match try std.sys.Random.bytes(16u64) {
+        .Ok(b) if b.len() >= 16u64 => b,
+        _ => {
+            std.sys.Stdio.eprintln("blood-acs: CSPRNG failed for SSE hub key")
+            return EXIT_ERR
+        },
+    }
+    let sip_arr: [u8; 16] = [0u8; 16]
+    for k in 0..16u64 { sip_arr[k] = sip_raw[k] }
+    let hub_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes(sip_arr)
+
+    let scheme: str = if web_config.tls { "https" } else { "http" }
+    provide { http.SseHub.MemoryWithKey(hub_key, http.SseHubConfig {}) } {
+        let (bound_web, web_handle): (http.BoundServer, http.ServerHandle) = acs.web.bind_web_server(web_config) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-acs: failed to bind web UI on ${web_config.bind.text()}: ${std.text.show(e)}")
+                return EXIT_ERR
+            },
+        }
+        defer web_handle.release()
+
+        let web_meta: acs.web.Meta = acs.web.Meta {
+            config_path: .Some(config_path.clone()),
+            read_only: web_config.read_only,
+            bind_label: web_config.bind.text(),
+            tls: web_config.tls,
+        }
+        std.sys.Stdio.eprintln("blood-acs: embedded Web UI listening on ${scheme}://${web_config.bind.text()} (db=${web_config.db_path}, read_only=${web_config.read_only})")
+
+        run_web_and_tacacs_scoped(
+            move bound_web,
+            web_handle,
+            rt,
+            store,
+            auth,
+            web_config,
+            web_meta,
+            config_path,
+        )
+    }
+}
+
 /// Testable CLI runner returning the process exit code.
 pub fn run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-    acs.PeerLookup, acs.Directory, acs.AuditSink
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
+    std.tasks.Tasks, acs.PeerLookup, acs.Directory, acs.AuditSink
 } {
     let config_path: Option<str> = .None
     let check_only: bool = false
     let hash_pw: Option<str> = .None
     let algo: str = "argon2id"
+    let web_bind_override: Option<str> = .None
+    let web_readonly_override: bool = false
 
     let i: u64 = 0
     while i < args.len() {
@@ -60,6 +219,20 @@ pub fn run_cli(
         if arg == "-t" || arg == "--check" || arg == "--validate" {
             check_only = true
             i += 1u64
+            continue
+        }
+        if arg == "--web-readonly" {
+            web_readonly_override = true
+            i += 1u64
+            continue
+        }
+        if arg == "--web-bind" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("blood-acs: --web-bind requires a host:port address")
+                return EXIT_USAGE
+            }
+            web_bind_override = .Some(args[i + 1u64].clone())
+            i += 2u64
             continue
         }
         if arg == "-c" || arg == "--config" {
@@ -119,7 +292,7 @@ pub fn run_cli(
         return EXIT_USAGE
     }
 
-    let cfg: acs.Config = match try acs.load_config_file(path) {
+    let loaded_config: acs.Config = match try acs.load_config_file(path) {
         .Ok(c) => c,
         .Err(e) => {
             std.sys.Stdio.eprintln("blood-acs: invalid config '${path}': ${std.text.show(e)}")
@@ -127,9 +300,40 @@ pub fn run_cli(
         },
     }
 
+    if web_bind_override is .Some(bind_raw) {
+        let parsed_bind: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_bytes(bind_raw) {
+            .Ok(sa) => sa,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("blood-acs: invalid --web-bind address '${bind_raw}'")
+                return EXIT_USAGE
+            },
+        }
+        let next_web: acs.WebConfig = match loaded_config.web {
+            .Some(wc) => wc.clone(),
+            .None => acs.WebConfig {},
+        }
+        next_web.enabled = true
+        next_web.bind = parsed_bind
+        if web_readonly_override { next_web.read_only = true }
+        loaded_config.web = .Some(next_web)
+        if (try acs.validate_config(loaded_config)) is .Err(e) {
+            std.sys.Stdio.eprintln("blood-acs: invalid web config after --web-bind override: ${std.text.show(e)}")
+            return EXIT_ERR
+        }
+    } else if web_readonly_override {
+        let cloned_web: Option<acs.WebConfig> = match loaded_config.web {
+            .Some(wc) => .Some(wc.clone()),
+            .None => .None,
+        }
+        if cloned_web is .Some(next_web) {
+            next_web.read_only = true
+            loaded_config.web = .Some(next_web)
+        }
+    }
+
     if check_only {
-        for j in 0..cfg.listeners.len() {
-            let l: acs.Listener = cfg.listeners[j]
+        for j in 0..loaded_config.listeners.len() {
+            let l: acs.Listener = loaded_config.listeners[j]
             if l.tls {
                 match try acs.load_tls_server_from_pem(l.cert_pem_path, l.key_pem_path) {
                     .Ok(ts) => ts.close(),
@@ -140,11 +344,32 @@ pub fn run_cli(
                 }
             }
         }
-        write_stdout("ok: config '${path}' valid (${cfg.listeners.len()} listener(s), ${cfg.clients.len()} client group(s), ${cfg.groups.len()} group(s), ${cfg.users.len()} local user(s))\n")
+        if loaded_config.web is .Some(wc) {
+            if wc.enabled && wc.tls {
+                match try acs.load_tls_server_from_pem(wc.cert_pem_path, wc.key_pem_path) {
+                    .Ok(ts) => ts.close(),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("blood-acs: Web UI TLS cert/key check failed: ${std.text.show(e)}")
+                        return EXIT_ERR
+                    },
+                }
+            }
+        }
+        let web_note: str = match loaded_config.web {
+            .Some(wc) if wc.enabled => ", web UI enabled on ${wc.bind.text()}",
+            _ => "",
+        }
+        write_stdout("ok: config '${path}' valid (${loaded_config.listeners.len()} listener(s), ${loaded_config.clients.len()} client group(s), ${loaded_config.groups.len()} group(s), ${loaded_config.users.len()} local user(s)${web_note})\n")
         return EXIT_OK
     }
 
-    match try acs.run_daemon(cfg, .Some(path)) {
+    if loaded_config.web is .Some(wc) {
+        if wc.enabled {
+            return run_with_web_ui(loaded_config, wc, path)
+        }
+    }
+
+    match try acs.run_daemon(loaded_config, .Some(path)) {
         .Ok(_) => EXIT_OK,
         .Err(e) => {
             std.sys.Stdio.eprintln("blood-acs: server error: ${std.text.show(e)}")

@@ -16,6 +16,20 @@ Package {
             source: .Path { path: "../../pkg/acs" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
+        Dep {
+            name: "acs.web"
+            source: .Path { path: "../../pkg/web" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                tag: "v0.0.24"
+                path: "pkg/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
     ]
     ffi: Ffi {}
 }

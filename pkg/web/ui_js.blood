@@ -1,0 +1,1326 @@
+/// Embedded zero-build vanilla JS SPA for blood-acs (`namespace acs.web`).
+/// Uses safe DOM builders (no innerHTML XSS) and zero external runtime dependencies.
+namespace acs.web
+
+pub const UI_APP_JS: str = "(function() {
+  'use strict';
+
+  var state = {
+    user: null,
+    role: 'auditor',
+    csrf: '',
+    readOnly: false,
+    view: 'dashboard',
+    usersTab: 'local',
+    policyTab: 'groups',
+    sse: null,
+    ssePaused: false,
+    liveEvents: [],
+    auditFilter: { kind: '', status: '', user: '', client: '', q: '', limit: 50, offset: 0 },
+    liveConfigToml: ''
+  };
+
+  function byId(id) { return document.getElementById(id); }
+
+  function canWrite() {
+    return state.role === 'admin' && !state.readOnly;
+  }
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) return;
+        if (k === 'class') node.className = v;
+        else if (k === 'text') node.textContent = String(v);
+        else if (k === 'value') node.value = String(v);
+        else if (k === 'checked') node.checked = Boolean(v);
+        else if (k === 'disabled') node.disabled = Boolean(v);
+        else if (k.indexOf('on') === 0 && typeof v === 'function') node.addEventListener(k.slice(2), v);
+        else node.setAttribute(k, v === true ? '' : String(v));
+      });
+    }
+    if (children) {
+      if (!Array.isArray(children)) children = [children];
+      children.forEach(function(c) {
+        if (c === null || c === undefined || c === false) return;
+        if (typeof c === 'string' || typeof c === 'number') node.appendChild(document.createTextNode(String(c)));
+        else node.appendChild(c);
+      });
+    }
+    return node;
+  }
+
+  function toast(msg, kind) {
+    var box = el('div', { class: 'toast ' + (kind || ''), text: msg });
+    byId('toast-stack').appendChild(box);
+    setTimeout(function() { if (box.parentNode) box.parentNode.removeChild(box); }, 3800);
+  }
+
+  function openModal(title, bodyNode) {
+    byId('modal-title').textContent = title;
+    var body = byId('modal-body');
+    body.innerHTML = '';
+    body.appendChild(bodyNode);
+    byId('modal-backdrop').classList.remove('hidden');
+  }
+
+  function closeModal() {
+    byId('modal-backdrop').classList.add('hidden');
+  }
+
+  function api(method, path, payload) {
+    var opts = { method: method, credentials: 'same-origin', headers: {} };
+    if (method !== 'GET' && method !== 'HEAD') {
+      opts.headers['X-CSRF-Token'] = state.csrf;
+    }
+    if (payload !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(payload);
+    }
+    return fetch(path, opts).then(function(res) {
+      return res.text().then(function(txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (_e) { data = { message: txt }; }
+        if (res.status === 401 && path !== '/api/v1/auth/login' && path !== '/api/v1/auth/me') {
+          showLogin();
+          throw new Error('Session expired');
+        }
+        if (!res.ok) {
+          var errMsg = (data && (data.message || data.detail || data.error)) || ('HTTP ' + res.status);
+          throw new Error(errMsg);
+        }
+        return data;
+      });
+    });
+  }
+
+  function fmtUptime(secs) {
+    secs = Math.max(0, Number(secs || 0));
+    var d = Math.floor(secs / 86400);
+    var h = Math.floor((secs % 86400) / 3600);
+    var m = Math.floor((secs % 3600) / 60);
+    var s = secs % 60;
+    if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+    if (h > 0) return h + 'h ' + m + 'm ' + s + 's';
+    return m + 'm ' + s + 's';
+  }
+
+  function fmtTimeShort(ts) {
+    if (!ts) return '-';
+    var idx = ts.indexOf('T');
+    return idx >= 0 ? ts.slice(idx + 1, idx + 9) : ts;
+  }
+
+  function fmtUnix(u) {
+    if (!u) return 'never';
+    try { return new Date(u * 1000).toISOString().replace('T', ' ').slice(0, 19) + 'Z'; }
+    catch (_e) { return String(u); }
+  }
+
+  function statusBadge(status) {
+    var cls = 'badge-neutral';
+    if (status === 'pass' || status === 'pass_add' || status === 'pass_repl' || status === 'success') cls = 'badge-ok';
+    else if (status === 'fail' || status === 'deny' || status === 'error') cls = 'badge-danger';
+    else if (status === 'start' || status === 'stop' || status === 'update') cls = 'badge-info';
+    return el('span', { class: 'badge ' + cls, text: status || '-' });
+  }
+
+  function kindBadge(kind) {
+    var cls = kind === 'authen' ? 'badge-info' : (kind === 'author' ? 'badge-warn' : (kind === 'acct' ? 'badge-ok' : 'badge-neutral'));
+    return el('span', { class: 'badge ' + cls, text: kind || '-' });
+  }
+
+  function splitCsv(raw) {
+    return String(raw || '').split(/[,\\n]+/).map(function(s) { return s.trim(); }).filter(Boolean);
+  }
+
+  function showAuditDetail(ev) {
+    var box = el('div', { class: 'stack' }, [
+      el('div', { class: 'row' }, [kindBadge(ev.kind), statusBadge(ev.status), el('span', { class: 'mono muted', text: ev.ts || fmtUnix(ev.ts_unix) })]),
+      el('pre', { class: 'json-pre', text: JSON.stringify(ev, null, 2) })
+    ]);
+    openModal('Audit Event #' + (ev.id || 'live'), box);
+  }
+
+  function connectSse() {
+    disconnectSse();
+    if (!window.EventSource) return;
+    var dot = byId('sse-dot');
+    var lbl = byId('sse-label');
+    dot.className = 'dot warn';
+    lbl.textContent = 'Connecting stream...';
+    var es = new EventSource('/api/v1/audit/stream');
+    state.sse = es;
+    es.onopen = function() {
+      dot.className = 'dot live';
+      lbl.textContent = 'Live SSE stream';
+    };
+    es.addEventListener('audit', function(msg) {
+      if (state.ssePaused) return;
+      try {
+        var ev = JSON.parse(msg.data);
+        state.liveEvents.unshift(ev);
+        if (state.liveEvents.length > 60) state.liveEvents.length = 60;
+        if (state.view === 'dashboard') renderLiveStreamList();
+      } catch (_e) {}
+    });
+    es.onerror = function() {
+      dot.className = 'dot warn';
+      lbl.textContent = 'Stream reconnecting...';
+    };
+  }
+
+  function disconnectSse() {
+    if (state.sse) {
+      state.sse.close();
+      state.sse = null;
+    }
+    var dot = byId('sse-dot');
+    var lbl = byId('sse-label');
+    if (dot) dot.className = 'dot';
+    if (lbl) lbl.textContent = 'Stream offline';
+  }
+
+  function renderLiveStreamList() {
+    var host = byId('live-stream-list');
+    if (!host) return;
+    host.innerHTML = '';
+    if (state.liveEvents.length === 0) {
+      host.appendChild(el('div', { class: 'muted small-text', style: 'padding: 16px;', text: 'Waiting for live TACACS+ or system events...' }));
+      return;
+    }
+    state.liveEvents.forEach(function(ev) {
+      host.appendChild(el('div', { class: 'stream-item', onclick: function() { showAuditDetail(ev); } }, [
+        el('span', { class: 'muted', text: fmtTimeShort(ev.ts) }),
+        kindBadge(ev.kind),
+        statusBadge(ev.status),
+        el('span', { text: ev.username || '-' }),
+        el('span', { class: 'muted', text: ev.client_name || ev.client_ip || '-' }),
+        el('span', { text: ev.detail || (ev.args && ev.args.join(' ')) || ev.action || '' })
+      ]));
+    });
+  }
+
+  /* ==================== DASHBOARD ==================== */
+  function renderDashboard() {
+    byId('view-title').textContent = 'Dashboard';
+    byId('view-subtitle').textContent = 'Live TACACS+ telemetry, 24-hour metrics, and real-time SSE audit feed';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading dashboard...</div>';
+
+    api('GET', '/api/v1/dashboard').then(function(d) {
+      byId('nav-version').textContent = 'v' + d.version;
+      if (state.liveEvents.length === 0 && Array.isArray(d.recent)) {
+        state.liveEvents = d.recent.slice(0, 40);
+      }
+      content.innerHTML = '';
+
+      var kpis = el('div', { class: 'grid-4' }, [
+        el('div', { class: 'kpi-card' }, [
+          el('div', { class: 'kpi-label', text: 'AuthN (24h)' }),
+          el('div', { class: 'kpi-value', text: String(d.authen_pass_24h + d.authen_fail_24h) }),
+          el('div', { class: 'kpi-sub' }, [
+            el('span', { class: 'badge badge-ok', text: d.authen_pass_24h + ' pass' }), ' ',
+            el('span', { class: 'badge badge-danger', text: d.authen_fail_24h + ' fail' })
+          ])
+        ]),
+        el('div', { class: 'kpi-card' }, [
+          el('div', { class: 'kpi-label', text: 'AuthZ (24h)' }),
+          el('div', { class: 'kpi-value', text: String(d.author_pass_24h + d.author_fail_24h) }),
+          el('div', { class: 'kpi-sub' }, [
+            el('span', { class: 'badge badge-ok', text: d.author_pass_24h + ' permit' }), ' ',
+            el('span', { class: 'badge badge-danger', text: d.author_fail_24h + ' deny' })
+          ])
+        ]),
+        el('div', { class: 'kpi-card' }, [
+          el('div', { class: 'kpi-label', text: 'Accounting (24h)' }),
+          el('div', { class: 'kpi-value', text: String(d.acct_total_24h) }),
+          el('div', { class: 'kpi-sub', text: 'Active TCP/TLS conns: ' + d.active_conns })
+        ]),
+        el('div', { class: 'kpi-card' }, [
+          el('div', { class: 'kpi-label', text: 'Runtime & Policy' }),
+          el('div', { class: 'kpi-value', text: fmtUptime(d.uptime_secs) }),
+          el('div', { class: 'kpi-sub', text: d.clients_count + ' NAS · ' + d.users_count + ' users · ' + d.groups_count + ' groups · reloads: ' + d.reload_count })
+        ])
+      ]);
+      content.appendChild(kpis);
+
+      function bucketCard(title, rows, danger) {
+        var maxV = 1;
+        (rows || []).forEach(function(r) { if (r.count > maxV) maxV = r.count; });
+        var body = el('div', { class: 'stack' });
+        if (!rows || rows.length === 0) {
+          body.appendChild(el('div', { class: 'muted small-text', text: 'No events in the last 24h.' }));
+        } else {
+          rows.forEach(function(r) {
+            var pct = Math.max(4, Math.round((r.count / maxV) * 100));
+            body.appendChild(el('div', { class: 'bar-row' }, [
+              el('span', { class: 'mono', text: r.label }),
+              el('div', { class: 'bar-track' }, [el('div', { class: 'bar-fill' + (danger ? ' danger' : ''), style: 'width:' + pct + '%' })]),
+              el('span', { class: 'mono muted', style: 'text-align:right', text: String(r.count) })
+            ]));
+          });
+        }
+        return el('div', { class: 'card' }, [
+          el('div', { class: 'card-head' }, [el('h3', { class: 'card-title', text: title })]),
+          body
+        ]);
+      }
+
+      content.appendChild(el('div', { class: 'grid-3' }, [
+        bucketCard('Top NAS Clients (24h)', d.top_clients, false),
+        bucketCard('Top Users (24h)', d.top_users, false),
+        bucketCard('Top Failure Reasons (24h)', d.top_denied, true)
+      ]));
+
+      var streamCard = el('div', { class: 'card' }, [
+        el('div', { class: 'card-head' }, [
+          el('h3', { class: 'card-title', text: 'Live Audit Stream (SSE)' }),
+          el('div', { class: 'row' }, [
+            el('button', { class: 'btn btn-sm', text: state.ssePaused ? 'Resume' : 'Pause', onclick: function(ev) {
+              state.ssePaused = !state.ssePaused;
+              ev.target.textContent = state.ssePaused ? 'Resume' : 'Pause';
+            } }),
+            el('button', { class: 'btn btn-sm', text: 'Clear', onclick: function() { state.liveEvents = []; renderLiveStreamList(); } })
+          ])
+        ]),
+        el('div', { id: 'live-stream-list', class: 'stream-list' })
+      ]);
+      content.appendChild(streamCard);
+      renderLiveStreamList();
+
+      var lrows = (d.listeners || []).map(function(l) {
+        return el('tr', null, [
+          el('td', { class: 'mono', text: l.name }),
+          el('td', { class: 'mono', text: l.bind }),
+          el('td', null, [el('span', { class: 'badge ' + (l.tls ? 'badge-ok' : 'badge-warn'), text: l.tls ? 'TLS 1.3 (RFC 9887)' : 'TCP (RFC 8907)' })]),
+          el('td', null, [el('span', { class: 'badge badge-neutral', text: l.single_connect ? 'single-connect' : 'per-session' })])
+        ]);
+      });
+      content.appendChild(el('div', { class: 'card' }, [
+        el('div', { class: 'card-head' }, [
+          el('h3', { class: 'card-title', text: 'Active Listeners' }),
+          el('div', { class: 'row' }, [
+            el('span', { class: 'badge ' + (d.ldap_configured ? 'badge-ok' : 'badge-neutral'), text: d.ldap_configured ? 'LDAP configured' : 'Local auth only' }),
+            el('span', { class: 'badge badge-neutral', text: 'Web: ' + d.web_bind + (d.web_tls ? ' (TLS)' : '') })
+          ])
+        ]),
+        el('div', { class: 'table-wrap' }, [
+          el('table', null, [
+            el('thead', null, [el('tr', null, [el('th', { text: 'Name' }), el('th', { text: 'Bind Address' }), el('th', { text: 'Transport' }), el('th', { text: 'Multiplexing' })])]),
+            el('tbody', null, lrows)
+          ])
+        ])
+      ]));
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== INVENTORY ==================== */
+  function openClientModal(existing) {
+    var isEdit = Boolean(existing);
+    var nameIn = el('input', { type: 'text', value: isEdit ? existing.name : '', disabled: isEdit, placeholder: 'core-routers' });
+    var cidrsIn = el('textarea', { class: 'mono', value: isEdit ? (existing.cidrs || []).join('\\n') : '10.0.0.0/24', placeholder: 'One CIDR per line, e.g. 10.0.0.0/24' });
+    var secretIn = el('input', { type: 'password', placeholder: isEdit ? 'Leave blank to keep current shared secret' : 'Shared TACACS+ key' });
+    var scSel = el('select', null, [
+      el('option', { value: 'inherit', text: 'Inherit listener default' }),
+      el('option', { value: 'true', text: 'Force enabled' }),
+      el('option', { value: 'false', text: 'Force disabled' })
+    ]);
+    scSel.value = (!isEdit || existing.single_connect === null) ? 'inherit' : (existing.single_connect ? 'true' : 'false');
+    var vendorIn = el('input', { type: 'text', value: isEdit ? (existing.vendor || '') : '', placeholder: 'Cisco IOS-XE / Arista EOS / Juniper' });
+    var siteIn = el('input', { type: 'text', value: isEdit ? (existing.site || '') : '', placeholder: 'syd-dc1' });
+    var notesIn = el('input', { type: 'text', value: isEdit ? (existing.notes || '') : '', placeholder: 'Core spine switches' });
+    var welcomeIn = el('input', { type: 'text', value: isEdit ? (existing.welcome_banner || '') : '', placeholder: 'Optional login welcome banner' });
+    var rejectIn = el('input', { type: 'text', value: isEdit ? (existing.reject_banner || '') : '', placeholder: 'Optional auth reject banner' });
+
+    var form = el('form', { class: 'stack', onsubmit: function(ev) {
+      ev.preventDefault();
+      var scVal = scSel.value === 'inherit' ? null : (scSel.value === 'true');
+      api('POST', '/api/v1/clients', {
+        name: nameIn.value.trim(),
+        cidrs: splitCsv(cidrsIn.value),
+        secret: secretIn.value,
+        single_connect: scVal,
+        welcome_banner: welcomeIn.value,
+        reject_banner: rejectIn.value,
+        vendor: vendorIn.value.trim(),
+        site: siteIn.value.trim(),
+        notes: notesIn.value.trim()
+      }).then(function(r) {
+        closeModal();
+        toast('Saved NAS client (rev #' + r.revision_id + ')', 'ok');
+        renderInventory();
+      }).catch(function(e) { toast(e.message, 'err'); });
+    } }, [
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Client Group Name' }), nameIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Single-Connect Mode' }), scSel])
+      ]),
+      el('label', { class: 'field' }, [el('span', { text: 'Authorized CIDRs (comma or newline separated)' }), cidrsIn]),
+      el('label', { class: 'field' }, [el('span', { text: 'Shared Secret (RFC 8907)' }), secretIn]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Vendor (inventory metadata)' }), vendorIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Site / POP (inventory metadata)' }), siteIn])
+      ]),
+      el('label', { class: 'field' }, [el('span', { text: 'Operator Notes' }), notesIn]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Welcome Banner' }), welcomeIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Reject Banner' }), rejectIn])
+      ]),
+      el('div', { class: 'row-between' }, [
+        el('span', { class: 'muted small-text', text: 'Saves revision, updates config, and hot-reloads TACACS+' }),
+        el('button', { type: 'submit', class: 'btn btn-primary', text: isEdit ? 'Save Changes' : 'Add NAS Client' })
+      ])
+    ]);
+    openModal(isEdit ? ('Edit NAS Client: ' + existing.name) : 'Add NAS Client', form);
+  }
+
+  function renderInventory() {
+    byId('view-title').textContent = 'NAS Inventory';
+    byId('view-subtitle').textContent = 'Manage authorized router/switch CIDR groups, shared keys, and live traffic metadata';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading inventory...</div>';
+
+    api('GET', '/api/v1/inventory').then(function(d) {
+      content.innerHTML = '';
+      var filterIn = el('input', { type: 'text', placeholder: 'Filter by name, CIDR, vendor, or site...', style: 'max-width: 300px;' });
+      var tbody = el('tbody');
+
+      function drawRows() {
+        var q = filterIn.value.trim().toLowerCase();
+        tbody.innerHTML = '';
+        (d.clients || []).forEach(function(c) {
+          var hay = (c.name + ' ' + (c.cidrs || []).join(' ') + ' ' + c.vendor + ' ' + c.site + ' ' + c.notes).toLowerCase();
+          if (q && hay.indexOf(q) < 0) return;
+          var actions = el('div', { class: 'row' });
+          if (canWrite()) {
+            actions.appendChild(el('button', { class: 'btn btn-sm', text: 'Edit', onclick: function() { openClientModal(c); } }));
+            actions.appendChild(el('button', { class: 'btn btn-danger btn-sm', text: 'Delete', onclick: function() {
+              if (!window.confirm('Delete NAS client ' + c.name + '?')) return;
+              api('DELETE', '/api/v1/clients/' + encodeURIComponent(c.name)).then(function() {
+                toast('Deleted client ' + c.name, 'ok');
+                renderInventory();
+              }).catch(function(e) { toast(e.message, 'err'); });
+            } }));
+          }
+          tbody.appendChild(el('tr', null, [
+            el('td', null, [el('strong', { text: c.name }), c.notes ? el('div', { class: 'muted small-text', text: c.notes }) : null]),
+            el('td', { class: 'mono', text: (c.cidrs || []).join(', ') }),
+            el('td', null, [el('span', { text: c.vendor || '-' }), c.site ? el('div', { class: 'muted small-text', text: c.site }) : null]),
+            el('td', null, [el('span', { class: 'badge ' + (c.secret_set ? 'badge-ok' : 'badge-warn'), text: c.secret_set ? 'configured' : 'TLS-only' })]),
+            el('td', { class: 'mono', text: String(c.hit_count || 0) }),
+            el('td', { class: 'mono muted small-text', text: fmtUnix(c.last_seen_unix) }),
+            el('td', null, [actions])
+          ]));
+        });
+      }
+      filterIn.addEventListener('input', drawRows);
+      drawRows();
+
+      content.appendChild(el('div', { class: 'card' }, [
+        el('div', { class: 'card-head' }, [
+          filterIn,
+          canWrite() ? el('button', { class: 'btn btn-primary btn-sm', text: '+ Add NAS Client', onclick: function() { openClientModal(null); } }) : null
+        ]),
+        el('div', { class: 'table-wrap' }, [
+          el('table', null, [
+            el('thead', null, [el('tr', null, [
+              el('th', { text: 'Name' }), el('th', { text: 'CIDRs' }), el('th', { text: 'Vendor / Site' }),
+              el('th', { text: 'Secret' }), el('th', { text: 'Hits' }), el('th', { text: 'Last Seen' }), el('th', { text: 'Actions' })
+            ])]),
+            tbody
+          ])
+        ])
+      ]));
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== USERS & LDAP ==================== */
+  function openUserModal(existing, groupNames) {
+    var isEdit = Boolean(existing);
+    var userIn = el('input', { type: 'text', value: isEdit ? existing.username : '', disabled: isEdit, placeholder: 'alice' });
+    var pwMode = el('select', null, [
+      isEdit ? el('option', { value: 'keep', text: 'Keep existing password (' + existing.password_kind + ')' }) : null,
+      el('option', { value: 'argon2id', text: 'Set password (Argon2id hash server-side)' }),
+      el('option', { value: 'pbkdf2', text: 'Set password (PBKDF2-SHA256 hash server-side)' }),
+      el('option', { value: 'ldap', text: 'Delegate password to LDAP / AD' }),
+      el('option', { value: 'deny', text: 'Locked / Deny login' }),
+      el('option', { value: 'clear', text: 'Cleartext (legacy CHAP/MS-CHAP only)' })
+    ]);
+    var pwVal = el('input', { type: 'password', placeholder: 'New plaintext password (when setting)' });
+    var enMode = el('select', null, [
+      el('option', { value: 'keep', text: isEdit && existing.has_enable ? 'Keep existing enable secret' : 'No per-user enable secret' }),
+      el('option', { value: 'argon2id', text: 'Set enable secret (Argon2id)' }),
+      el('option', { value: 'none', text: 'Clear enable secret' })
+    ]);
+    var enVal = el('input', { type: 'password', placeholder: 'Optional enable secret' });
+    var groupsIn = el('input', { type: 'text', value: isEdit ? (existing.groups || []).join(', ') : '', placeholder: groupNames.length ? ('Available: ' + groupNames.join(', ')) : 'netops' });
+    var privIn = el('input', { type: 'number', min: '0', max: '15', value: (isEdit && existing.priv_lvl !== null) ? String(existing.priv_lvl) : '', placeholder: 'Inherit' });
+    var cidrsIn = el('input', { type: 'text', class: 'mono', value: isEdit ? (existing.source_cidrs || []).join(', ') : '', placeholder: 'Optional rem_addr CIDRs, e.g. 192.0.2.0/24' });
+    var disChk = el('input', { type: 'checkbox', checked: isEdit ? existing.disabled : false });
+    var dspChk = el('input', { type: 'checkbox', checked: isEdit ? existing.default_service_permit : false });
+
+    var form = el('form', { class: 'stack', onsubmit: function(ev) {
+      ev.preventDefault();
+      var pl = privIn.value.trim() === '' ? null : parseInt(privIn.value, 10);
+      api('POST', '/api/v1/users', {
+        username: userIn.value.trim(),
+        password_mode: pwMode.value,
+        password_value: pwVal.value,
+        enable_mode: enMode.value,
+        enable_value: enVal.value,
+        groups: splitCsv(groupsIn.value),
+        priv_lvl: pl,
+        source_cidrs: splitCsv(cidrsIn.value),
+        disabled: disChk.checked,
+        default_service_permit: dspChk.checked
+      }).then(function(r) {
+        closeModal();
+        toast('Saved user (rev #' + r.revision_id + ')', 'ok');
+        renderUsers();
+      }).catch(function(e) { toast(e.message, 'err'); });
+    } }, [
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Username' }), userIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Privilege Level (0-15)' }), privIn])
+      ]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Password Mode' }), pwMode]),
+        el('label', { class: 'field' }, [el('span', { text: 'Password Value' }), pwVal])
+      ]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Enable Password Mode' }), enMode]),
+        el('label', { class: 'field' }, [el('span', { text: 'Enable Secret' }), enVal])
+      ]),
+      el('label', { class: 'field' }, [el('span', { text: 'Policy Groups (comma-separated)' }), groupsIn]),
+      el('label', { class: 'field' }, [el('span', { text: 'Allowed Source CIDRs (rem_addr)' }), cidrsIn]),
+      el('div', { class: 'row' }, [
+        el('label', { class: 'field-check' }, [disChk, 'Account disabled']),
+        el('label', { class: 'field-check' }, [dspChk, 'Default service permit'])
+      ]),
+      el('div', { class: 'row-between' }, [
+        el('span', { class: 'muted small-text', text: 'Passwords are hashed server-side before saving' }),
+        el('button', { type: 'submit', class: 'btn btn-primary', text: isEdit ? 'Save User' : 'Create User' })
+      ])
+    ]);
+    openModal(isEdit ? ('Edit User: ' + existing.username) : 'Create Local User', form);
+  }
+
+  function openHashModal() {
+    var pwIn = el('input', { type: 'password', placeholder: 'Enter password to hash' });
+    var algoSel = el('select', null, [
+      el('option', { value: 'argon2id', text: 'Argon2id (recommended)' }),
+      el('option', { value: 'pbkdf2', text: 'PBKDF2-HMAC-SHA256' })
+    ]);
+    var outBox = el('textarea', { class: 'mono', readonly: true, placeholder: 'Generated PHC hash will appear here...' });
+    var form = el('form', { class: 'stack', onsubmit: function(ev) {
+      ev.preventDefault();
+      api('POST', '/api/v1/tools/hash-password', { password: pwIn.value, algorithm: algoSel.value }).then(function(r) {
+        outBox.value = r.hash;
+        toast('Generated hash', 'ok');
+      }).catch(function(e) { toast(e.message, 'err'); });
+    } }, [
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Password' }), pwIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Algorithm' }), algoSel])
+      ]),
+      el('button', { type: 'submit', class: 'btn btn-primary', text: 'Generate Hash' }),
+      el('label', { class: 'field' }, [el('span', { text: 'PHC Hash Output' }), outBox])
+    ]);
+    openModal('Password Hash Generator', form);
+  }
+
+  function renderUsers() {
+    byId('view-title').textContent = 'Users & LDAP / Active Directory';
+    byId('view-subtitle').textContent = 'Manage local TACACS+ accounts and live LDAPv3 / Active Directory integration';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading users and LDAP config...</div>';
+
+    Promise.all([api('GET', '/api/v1/users'), api('GET', '/api/v1/groups')]).then(function(pair) {
+      var d = pair[0];
+      var groupNames = (pair[1].groups || []).map(function(g) { return g.name; });
+      content.innerHTML = '';
+
+      var tabs = el('div', { class: 'tabs' }, [
+        el('button', { class: 'tab-btn' + (state.usersTab === 'local' ? ' active' : ''), text: 'Local Users (' + (d.users || []).length + ')', onclick: function() { state.usersTab = 'local'; renderUsers(); } }),
+        el('button', { class: 'tab-btn' + (state.usersTab === 'ldap' ? ' active' : ''), text: 'LDAP / Active Directory', onclick: function() { state.usersTab = 'ldap'; renderUsers(); } })
+      ]);
+      content.appendChild(tabs);
+
+      if (state.usersTab === 'local') {
+        var rows = (d.users || []).map(function(u) {
+          var actions = el('div', { class: 'row' });
+          if (canWrite()) {
+            actions.appendChild(el('button', { class: 'btn btn-sm', text: 'Edit', onclick: function() { openUserModal(u, groupNames); } }));
+            actions.appendChild(el('button', { class: 'btn btn-danger btn-sm', text: 'Delete', onclick: function() {
+              if (!window.confirm('Delete user ' + u.username + '?')) return;
+              api('DELETE', '/api/v1/users/' + encodeURIComponent(u.username)).then(function() {
+                toast('Deleted user ' + u.username, 'ok');
+                renderUsers();
+              }).catch(function(e) { toast(e.message, 'err'); });
+            } }));
+          }
+          return el('tr', null, [
+            el('td', null, [el('strong', { text: u.username })]),
+            el('td', null, [el('span', { class: 'badge ' + (u.password_kind === 'argon2id' || u.password_kind === 'ldap' ? 'badge-ok' : 'badge-warn'), text: u.password_kind })]),
+            el('td', null, (u.groups || []).map(function(g) { return el('span', { class: 'badge badge-info', style: 'margin-right:4px', text: g }); })),
+            el('td', { class: 'mono', text: u.priv_lvl !== null ? String(u.priv_lvl) : 'inherit' }),
+            el('td', { class: 'mono small-text', text: (u.source_cidrs || []).join(', ') || 'any' }),
+            el('td', null, [el('span', { class: 'badge ' + (u.disabled ? 'badge-danger' : 'badge-ok'), text: u.disabled ? 'disabled' : 'active' })]),
+            el('td', null, [actions])
+          ]);
+        });
+        content.appendChild(el('div', { class: 'card' }, [
+          el('div', { class: 'card-head' }, [
+            el('h3', { class: 'card-title', text: 'Local User Accounts' }),
+            el('div', { class: 'row' }, [
+              state.role === 'admin' ? el('button', { class: 'btn btn-sm', text: 'Hash Generator', onclick: openHashModal }) : null,
+              canWrite() ? el('button', { class: 'btn btn-primary btn-sm', text: '+ Add User', onclick: function() { openUserModal(null, groupNames); } }) : null
+            ])
+          ]),
+          el('div', { class: 'table-wrap' }, [
+            el('table', null, [
+              el('thead', null, [el('tr', null, [
+                el('th', { text: 'Username' }), el('th', { text: 'Auth' }), el('th', { text: 'Groups' }),
+                el('th', { text: 'Priv' }), el('th', { text: 'Source CIDRs' }), el('th', { text: 'Status' }), el('th', { text: 'Actions' })
+              ])]),
+              el('tbody', null, rows)
+            ])
+          ])
+        ]));
+      } else {
+        var lc = d.ldap || { configured: false };
+        var enChk = el('input', { type: 'checkbox', checked: Boolean(lc.configured), disabled: !canWrite() });
+        var urlsIn = el('textarea', { class: 'mono', value: (lc.urls || []).join('\\n'), disabled: !canWrite(), placeholder: 'ldaps://dc01.corp.example:636\\nldaps://dc02.corp.example:636' });
+        var tlsSel = el('select', { disabled: !canWrite() }, [
+          el('option', { value: 'starttls', text: 'StartTLS (RFC 4511)' }),
+          el('option', { value: 'ldaps', text: 'LDAPS (TLS 1.3)' }),
+          el('option', { value: 'plain', text: 'Plaintext (lab only)' })
+        ]);
+        tlsSel.value = lc.tls_mode || 'starttls';
+        var caIn = el('input', { type: 'text', class: 'mono', value: lc.ca_pem_path || '', disabled: !canWrite(), placeholder: 'Optional CA PEM path (blank = system roots)' });
+        var bindDnIn = el('input', { type: 'text', class: 'mono', value: lc.bind_dn || '', disabled: !canWrite(), placeholder: 'cn=svc-tacacs,ou=Service,dc=corp,dc=example' });
+        var bindPwIn = el('input', { type: 'password', disabled: !canWrite(), placeholder: lc.bind_password_set ? 'Leave blank to keep stored bind password' : 'Service bind password' });
+        var baseDnIn = el('input', { type: 'text', class: 'mono', value: lc.base_dn || '', disabled: !canWrite(), placeholder: 'dc=corp,dc=example' });
+        var filterIn = el('input', { type: 'text', class: 'mono', value: lc.user_filter || '(uid={user})', disabled: !canWrite() });
+        var grpAttrIn = el('input', { type: 'text', class: 'mono', value: lc.group_attr || 'memberOf', disabled: !canWrite() });
+        var defGrpIn = el('input', { type: 'text', value: (lc.default_groups || []).join(', '), disabled: !canWrite(), placeholder: 'Optional fallback policy groups' });
+        var ttlIn = el('input', { type: 'number', value: String(lc.cache_ttl_secs || 60), disabled: !canWrite() });
+        var timeoutIn = el('input', { type: 'number', value: String(lc.timeout_ms || 5000), disabled: !canWrite() });
+        var nestedChk = el('input', { type: 'checkbox', checked: Boolean(lc.ad_nested_groups), disabled: !canWrite() });
+        var uacChk = el('input', { type: 'checkbox', checked: lc.configured ? Boolean(lc.check_ad_uac) : true, disabled: !canWrite() });
+        var chpChk = el('input', { type: 'checkbox', checked: Boolean(lc.allow_password_change), disabled: !canWrite() });
+        var gmText = (lc.group_map || []).map(function(m) { return m.ldap + ' => ' + m.group; }).join('\\n');
+        var gmIn = el('textarea', { class: 'mono', value: gmText, disabled: !canWrite(), placeholder: 'One mapping per line: AD-NetOps => netops' });
+
+        function buildLdapPayload() {
+          var gm = [];
+          gmIn.value.split('\\n').forEach(function(line) {
+            var idx = line.indexOf('=>');
+            if (idx > 0) {
+              var l = line.slice(0, idx).trim();
+              var g = line.slice(idx + 2).trim();
+              if (l && g) gm.push({ ldap: l, group: g });
+            }
+          });
+          return {
+            configured: enChk.checked,
+            urls: splitCsv(urlsIn.value),
+            tls_mode: tlsSel.value,
+            ca_pem_path: caIn.value.trim(),
+            timeout_ms: parseInt(timeoutIn.value, 10) || 5000,
+            bind_dn: bindDnIn.value.trim(),
+            bind_password: bindPwIn.value,
+            base_dn: baseDnIn.value.trim(),
+            user_filter: filterIn.value.trim() || '(uid={user})',
+            group_attr: grpAttrIn.value.trim() || 'memberOf',
+            ad_nested_groups: nestedChk.checked,
+            check_ad_uac: uacChk.checked,
+            allow_password_change: chpChk.checked,
+            cache_ttl_secs: parseInt(ttlIn.value, 10) || 60,
+            default_groups: splitCsv(defGrpIn.value),
+            group_map: gm
+          };
+        }
+
+        var testUserIn = el('input', { type: 'text', placeholder: 'Optional username to search & map groups (e.g. alice)' });
+        var probeOut = el('div', { class: 'stack' });
+
+        var probeBtn = el('button', { type: 'button', class: 'btn btn-secondary', disabled: state.role !== 'admin', text: 'Test LDAP Bind & Lookup', onclick: function() {
+          probeOut.innerHTML = '<div class=\"muted\">Probing LDAP server...</div>';
+          var payload = buildLdapPayload();
+          payload.test_username = testUserIn.value.trim();
+          api('POST', '/api/v1/ldap/test', payload).then(function(r) {
+            probeOut.innerHTML = '';
+            probeOut.appendChild(el('div', { class: 'alert ' + (r.connected && r.service_bind_ok ? 'alert-ok' : 'alert-danger'), text: r.detail || (r.connected ? 'Connected' : 'Connection failed') }));
+            var chips = el('div', { class: 'row' }, [
+              el('span', { class: 'badge ' + (r.connected ? 'badge-ok' : 'badge-danger'), text: 'TCP: ' + (r.connected ? 'ok' : 'fail') }),
+              el('span', { class: 'badge ' + (r.tls_active ? 'badge-ok' : 'badge-warn'), text: 'TLS: ' + (r.tls_active ? 'active' : 'off') }),
+              el('span', { class: 'badge ' + (r.service_bind_ok ? 'badge-ok' : 'badge-danger'), text: 'Bind: ' + (r.service_bind_ok ? 'ok' : 'fail') }),
+              r.is_active_directory ? el('span', { class: 'badge badge-info', text: 'Active Directory' }) : null,
+              r.supports_password_modify ? el('span', { class: 'badge badge-info', text: 'RFC 3062 PasswdMod' }) : null
+            ]);
+            probeOut.appendChild(chips);
+            if (r.default_naming_context) {
+              probeOut.appendChild(el('div', { class: 'mono small-text muted', text: 'defaultNamingContext: ' + r.default_naming_context }));
+            }
+            if (r.lookup_user) {
+              probeOut.appendChild(el('pre', { class: 'json-pre', text: JSON.stringify({
+                user: r.lookup_user, found: r.user_found, dn: r.user_dn, disabled: r.user_disabled,
+                raw_groups: r.raw_groups, mapped_policy_groups: r.mapped_groups
+              }, null, 2) }));
+            }
+          }).catch(function(e) {
+            probeOut.innerHTML = '';
+            probeOut.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+          });
+        } });
+
+        content.appendChild(el('div', { class: 'grid-2' }, [
+          el('div', { class: 'card stack' }, [
+            el('div', { class: 'card-head' }, [
+              el('h3', { class: 'card-title', text: 'LDAPv3 / AD Backend Configuration' }),
+              el('label', { class: 'field-check' }, [enChk, 'Enable LDAP'])
+            ]),
+            el('label', { class: 'field' }, [el('span', { text: 'LDAP URLs (one per line; failover in order)' }), urlsIn]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'TLS Mode' }), tlsSel]),
+              el('label', { class: 'field' }, [el('span', { text: 'CA PEM Path' }), caIn])
+            ]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Service Bind DN' }), bindDnIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'Bind Password' }), bindPwIn])
+            ]),
+            el('div', { class: 'grid-2' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Search Base DN' }), baseDnIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'User Filter ({user})' }), filterIn])
+            ]),
+            el('div', { class: 'grid-3' }, [
+              el('label', { class: 'field' }, [el('span', { text: 'Group Attr' }), grpAttrIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'Cache TTL (s)' }), ttlIn]),
+              el('label', { class: 'field' }, [el('span', { text: 'Timeout (ms)' }), timeoutIn])
+            ]),
+            el('label', { class: 'field' }, [el('span', { text: 'Default Policy Groups' }), defGrpIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Group Mappings (LDAP CN or DN => policy_group)' }), gmIn]),
+            el('div', { class: 'row' }, [
+              el('label', { class: 'field-check' }, [nestedChk, 'AD nested groups (1.2.840.113556.1.4.1941)']),
+              el('label', { class: 'field-check' }, [uacChk, 'Check AD userAccountControl']),
+              el('label', { class: 'field-check' }, [chpChk, 'Allow RFC 3062 password change'])
+            ]),
+            canWrite() ? el('button', { type: 'button', class: 'btn btn-primary', text: 'Save & Hot-Reload LDAP Config', onclick: function() {
+              api('POST', '/api/v1/ldap/config', buildLdapPayload()).then(function(r) {
+                toast('Saved LDAP config (rev #' + r.revision_id + ')', 'ok');
+                renderUsers();
+              }).catch(function(e) { toast(e.message, 'err'); });
+            } }) : null
+          ]),
+          el('div', { class: 'card stack' }, [
+            el('div', { class: 'card-head' }, [el('h3', { class: 'card-title', text: 'Live LDAP Probe & User Lookup' })]),
+            el('p', { class: 'muted small-text', style: 'margin:0', text: 'Tests live TCP/TLS handshake, RootDSE discovery, service bind, and optional user + group-mapping lookup against the settings on the left.' }),
+            el('label', { class: 'field' }, [el('span', { text: 'Test Username (optional)' }), testUserIn]),
+            probeBtn,
+            probeOut
+          ])
+        ]));
+      }
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== RBAC POLICY & SIMULATOR ==================== */
+  function openGroupModal(existing) {
+    var isEdit = Boolean(existing);
+    var nameIn = el('input', { type: 'text', value: isEdit ? existing.name : '', disabled: isEdit, placeholder: 'netops' });
+    var parentsIn = el('input', { type: 'text', value: isEdit ? (existing.parents || []).join(', ') : '', placeholder: 'readonly' });
+    var privIn = el('input', { type: 'number', min: '0', max: '15', value: (isEdit && existing.priv_lvl !== null) ? String(existing.priv_lvl) : '', placeholder: '15' });
+    var defCmdChk = el('input', { type: 'checkbox', checked: isEdit ? existing.default_cmd_permit : false });
+    var clientsIn = el('input', { type: 'text', value: isEdit ? (existing.allowed_clients || []).join(', ') : '', placeholder: 'Blank = all NAS clients' });
+    var remIn = el('input', { type: 'text', class: 'mono', value: isEdit ? (existing.allowed_rem_cidrs || []).join(', ') : '', placeholder: 'Blank = any admin workstation IP' });
+    var twDays = el('input', { type: 'text', value: (isEdit && existing.time_window) ? existing.time_window.days : '', placeholder: 'e.g. mon-fri or * (blank = always)' });
+    var twStart = el('input', { type: 'text', value: (isEdit && existing.time_window) ? existing.time_window.start : '00:00', placeholder: '08:00' });
+    var twEnd = el('input', { type: 'text', value: (isEdit && existing.time_window) ? existing.time_window.end : '24:00', placeholder: '18:00' });
+
+    var svcRows = (isEdit && existing.services ? existing.services : [{ name: 'shell', protocol: '', default_permit: true, set: ['priv-lvl=15'] }]).map(function(s) {
+      return { name: s.name || '', protocol: s.protocol || '', default_permit: s.default_permit !== false, set: (s.set || []).join(', ') };
+    });
+    var cmdRows = (isEdit && existing.cmd_rules ? existing.cmd_rules : []).map(function(c) {
+      return { cmd: c.cmd || '', args: (c.args || []).join(', '), action: c.action || 'permit', message: c.message || '' };
+    });
+
+    var svcHost = el('div', { class: 'stack' });
+    var cmdHost = el('div', { class: 'stack' });
+
+    function drawSvcRows() {
+      svcHost.innerHTML = '';
+      svcRows.forEach(function(r, idx) {
+        var nIn = el('input', { type: 'text', value: r.name, placeholder: 'shell', oninput: function() { r.name = nIn.value; } });
+        var pIn = el('input', { type: 'text', value: r.protocol, placeholder: 'protocol (opt)', oninput: function() { r.protocol = pIn.value; } });
+        var aIn = el('input', { type: 'text', class: 'mono', value: r.set, placeholder: 'priv-lvl=15, role=admin', oninput: function() { r.set = aIn.value; } });
+        svcHost.appendChild(el('div', { class: 'subrow stack' }, [
+          el('div', { class: 'grid-3' }, [nIn, pIn, el('button', { type: 'button', class: 'btn btn-danger btn-sm', text: 'Remove', onclick: function() { svcRows.splice(idx, 1); drawSvcRows(); } })]),
+          aIn
+        ]));
+      });
+    }
+    function drawCmdRows() {
+      cmdHost.innerHTML = '';
+      cmdRows.forEach(function(r, idx) {
+        var actSel = el('select', { onchange: function() { r.action = actSel.value; } }, [
+          el('option', { value: 'permit', text: 'PERMIT' }),
+          el('option', { value: 'deny', text: 'DENY' })
+        ]);
+        actSel.value = r.action;
+        var cIn = el('input', { type: 'text', class: 'mono', value: r.cmd, placeholder: '^show$$', oninput: function() { r.cmd = cIn.value; } });
+        var argIn = el('input', { type: 'text', class: 'mono', value: r.args, placeholder: 'arg regexes (comma-sep)', oninput: function() { r.args = argIn.value; } });
+        var mIn = el('input', { type: 'text', value: r.message, placeholder: 'Optional deny/permit message', oninput: function() { r.message = mIn.value; } });
+        cmdHost.appendChild(el('div', { class: 'subrow stack' }, [
+          el('div', { class: 'grid-3' }, [actSel, cIn, el('button', { type: 'button', class: 'btn btn-danger btn-sm', text: 'Remove', onclick: function() { cmdRows.splice(idx, 1); drawCmdRows(); } })]),
+          el('div', { class: 'grid-2' }, [argIn, mIn])
+        ]));
+      });
+    }
+    drawSvcRows();
+    drawCmdRows();
+
+    var form = el('form', { class: 'stack', onsubmit: function(ev) {
+      ev.preventDefault();
+      var pl = privIn.value.trim() === '' ? null : parseInt(privIn.value, 10);
+      var tw = twDays.value.trim() ? { days: twDays.value.trim(), start: twStart.value.trim() || '00:00', end: twEnd.value.trim() || '24:00' } : null;
+      api('POST', '/api/v1/groups', {
+        name: nameIn.value.trim(),
+        parents: splitCsv(parentsIn.value),
+        priv_lvl: pl,
+        default_cmd_permit: defCmdChk.checked,
+        allowed_clients: splitCsv(clientsIn.value),
+        allowed_rem_cidrs: splitCsv(remIn.value),
+        time_window: tw,
+        services: svcRows.filter(function(r) { return r.name.trim(); }).map(function(r) {
+          return { name: r.name.trim(), protocol: r.protocol.trim(), default_permit: true, set: splitCsv(r.set) };
+        }),
+        cmd_rules: cmdRows.filter(function(r) { return r.cmd.trim(); }).map(function(r) {
+          return { cmd: r.cmd.trim(), args: splitCsv(r.args), action: r.action, message: r.message.trim(), add: [] };
+        })
+      }).then(function(r) {
+        closeModal();
+        toast('Saved policy group (rev #' + r.revision_id + ')', 'ok');
+        renderPolicy();
+      }).catch(function(e) { toast(e.message, 'err'); });
+    } }, [
+      el('div', { class: 'grid-3' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Group Name' }), nameIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Inherit Parents' }), parentsIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Priv-Lvl (0-15)' }), privIn])
+      ]),
+      el('div', { class: 'grid-2' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Allowed NAS Clients' }), clientsIn]),
+        el('label', { class: 'field' }, [el('span', { text: 'Allowed Remote CIDRs' }), remIn])
+      ]),
+      el('div', { class: 'grid-3' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'UTC Days Window' }), twDays]),
+        el('label', { class: 'field' }, [el('span', { text: 'UTC Start (HH:MM)' }), twStart]),
+        el('label', { class: 'field' }, [el('span', { text: 'UTC End (HH:MM)' }), twEnd])
+      ]),
+      el('label', { class: 'field-check' }, [defCmdChk, 'Default permit unmatched commands']),
+      el('div', { class: 'row-between' }, [
+        el('strong', { text: 'Service Rules (RFC 8907 AV-Pairs)' }),
+        el('button', { type: 'button', class: 'btn btn-sm', text: '+ Add Service', onclick: function() { svcRows.push({ name: 'shell', protocol: '', default_permit: true, set: '' }); drawSvcRows(); } })
+      ]),
+      svcHost,
+      el('div', { class: 'row-between' }, [
+        el('strong', { text: 'Per-Command Regex Rules (first match wins)' }),
+        el('button', { type: 'button', class: 'btn btn-sm', text: '+ Add Command Rule', onclick: function() { cmdRows.push({ cmd: '', args: '', action: 'permit', message: '' }); drawCmdRows(); } })
+      ]),
+      cmdHost,
+      el('div', { class: 'row-between' }, [
+        el('span', { class: 'muted small-text', text: 'Validates regex syntax & inheritance cycles before reload' }),
+        el('button', { type: 'submit', class: 'btn btn-primary', text: isEdit ? 'Save Group' : 'Create Group' })
+      ])
+    ]);
+    openModal(isEdit ? ('Edit Policy Group: ' + existing.name) : 'Create Policy Group', form);
+  }
+
+  function renderPolicy() {
+    byId('view-title').textContent = 'RBAC Policy & Simulator';
+    byId('view-subtitle').textContent = 'Configure RFC 8907 service AV-pairs, command regex rules, and dry-run authorization queries';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading policy groups...</div>';
+
+    api('GET', '/api/v1/groups').then(function(d) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'tabs' }, [
+        el('button', { class: 'tab-btn' + (state.policyTab === 'groups' ? ' active' : ''), text: 'Policy Groups (' + (d.groups || []).length + ')', onclick: function() { state.policyTab = 'groups'; renderPolicy(); } }),
+        el('button', { class: 'tab-btn' + (state.policyTab === 'simulator' ? ' active' : ''), text: 'Policy Simulator', onclick: function() { state.policyTab = 'simulator'; renderPolicy(); } })
+      ]));
+
+      if (state.policyTab === 'groups') {
+        var hdr = el('div', { class: 'row-between' }, [
+          el('span', { class: 'muted small-text', text: 'Child rules take precedence over inherited parent groups.' }),
+          canWrite() ? el('button', { class: 'btn btn-primary btn-sm', text: '+ Add Policy Group', onclick: function() { openGroupModal(null); } }) : null
+        ]);
+        content.appendChild(hdr);
+
+        var grid = el('div', { class: 'grid-2' });
+        (d.groups || []).forEach(function(g) {
+          var actions = el('div', { class: 'row' });
+          if (canWrite()) {
+            actions.appendChild(el('button', { class: 'btn btn-sm', text: 'Edit', onclick: function() { openGroupModal(g); } }));
+            actions.appendChild(el('button', { class: 'btn btn-danger btn-sm', text: 'Delete', onclick: function() {
+              if (!window.confirm('Delete policy group ' + g.name + '?')) return;
+              api('DELETE', '/api/v1/groups/' + encodeURIComponent(g.name)).then(function() {
+                toast('Deleted group ' + g.name, 'ok');
+                renderPolicy();
+              }).catch(function(e) { toast(e.message, 'err'); });
+            } }));
+          }
+          var metaBadges = el('div', { class: 'row' }, [
+            g.priv_lvl !== null ? el('span', { class: 'badge badge-info', text: 'priv-lvl=' + g.priv_lvl }) : null,
+            el('span', { class: 'badge ' + (g.default_cmd_permit ? 'badge-warn' : 'badge-neutral'), text: g.default_cmd_permit ? 'default-cmd: permit' : 'default-cmd: deny' }),
+            (g.parents || []).length ? el('span', { class: 'badge badge-neutral', text: 'inherits: ' + g.parents.join(', ') }) : null,
+            g.time_window ? el('span', { class: 'badge badge-info', text: 'UTC ' + g.time_window.days + ' ' + g.time_window.start + '-' + g.time_window.end }) : null
+          ]);
+          var svcLines = (g.services || []).map(function(s) {
+            return el('div', { class: 'mono small-text', text: 'service ' + s.name + (s.protocol ? '/' + s.protocol : '') + ' -> [' + (s.set || []).join(', ') + ']' });
+          });
+          var cmdLines = (g.cmd_rules || []).map(function(c) {
+            return el('div', { class: 'row small-text' }, [
+              el('span', { class: 'badge ' + (c.action === 'permit' ? 'badge-ok' : 'badge-danger'), text: c.action.toUpperCase() }),
+              el('span', { class: 'mono', text: c.cmd + ((c.args && c.args.length) ? (' ' + c.args.join(' ')) : '') }),
+              c.message ? el('span', { class: 'muted', text: '(' + c.message + ')' }) : null
+            ]);
+          });
+          grid.appendChild(el('div', { class: 'card stack' }, [
+            el('div', { class: 'card-head' }, [el('h3', { class: 'card-title', text: g.name }), actions]),
+            metaBadges,
+            svcLines.length ? el('div', { class: 'subrow stack' }, svcLines) : null,
+            cmdLines.length ? el('div', { class: 'subrow stack' }, cmdLines) : null
+          ]));
+        });
+        content.appendChild(grid);
+      } else {
+        var userIn = el('input', { type: 'text', placeholder: 'alice' });
+        var grpOverIn = el('input', { type: 'text', placeholder: 'Optional override groups (leave blank to resolve user)' });
+        var clientIn = el('input', { type: 'text', placeholder: 'NAS client name (e.g. core-routers)' });
+        var ipIn = el('input', { type: 'text', class: 'mono', placeholder: 'Or NAS IP (e.g. 10.0.0.1)' });
+        var remIn = el('input', { type: 'text', class: 'mono', placeholder: 'Admin workstation IP (e.g. 192.0.2.10)' });
+        var modeSel = el('select', null, [
+          el('option', { value: 'cmd', text: 'Per-Command Authorization (shell cmd)' }),
+          el('option', { value: 'service', text: 'Service / Shell Exec Authorization' })
+        ]);
+        var svcIn = el('input', { type: 'text', value: 'shell' });
+        var cmdIn = el('input', { type: 'text', class: 'mono', value: 'show', placeholder: 'show / configure / reload' });
+        var argsIn = el('input', { type: 'text', class: 'mono', value: 'ip route', placeholder: 'Space-separated command arguments' });
+        var simResult = el('div', { class: 'stack' });
+
+        var simForm = el('form', { class: 'card stack', onsubmit: function(ev) {
+          ev.preventDefault();
+          simResult.innerHTML = '<div class=\"muted\">Evaluating live policy...</div>';
+          var payload = {
+            username: userIn.value.trim(),
+            groups: splitCsv(grpOverIn.value),
+            client_name: clientIn.value.trim(),
+            client_ip: ipIn.value.trim(),
+            rem_addr: remIn.value.trim(),
+            service: svcIn.value.trim() || 'shell'
+          };
+          if (modeSel.value === 'cmd') {
+            payload.cmd = cmdIn.value.trim();
+            payload.cmd_args = argsIn.value.trim() ? argsIn.value.trim().split(/\\s+/) : [];
+          }
+          api('POST', '/api/v1/policy/simulate', payload).then(function(r) {
+            simResult.innerHTML = '';
+            var cls = r.permitted ? 'alert-ok' : 'alert-danger';
+            var title = r.permitted ? ('PERMIT (' + r.status + ')') : ('DENY (' + r.status + ')');
+            simResult.appendChild(el('div', { class: 'alert ' + cls }, [
+              el('strong', { text: title }),
+              r.server_msg ? el('div', { text: r.server_msg }) : null
+            ]));
+            simResult.appendChild(el('div', { class: 'row' }, [
+              el('span', { class: 'badge badge-neutral', text: 'Backend: ' + (r.backend || 'none') }),
+              r.resolved_client ? el('span', { class: 'badge badge-info', text: 'Matched NAS: ' + r.resolved_client }) : null,
+              el('span', { class: 'badge badge-info', text: 'Effective Groups: ' + ((r.effective_groups || []).join(' -> ') || 'none') })
+            ]));
+            simResult.appendChild(el('pre', { class: 'json-pre', text: JSON.stringify({ request_args: r.request_args, response_args: r.args, data: r.data }, null, 2) }));
+          }).catch(function(e) {
+            simResult.innerHTML = '';
+            simResult.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+          });
+        } }, [
+          el('h3', { class: 'card-title', text: 'Dry-Run Authorization Query' }),
+          el('div', { class: 'grid-2' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Username (local or LDAP)' }), userIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Or Override Policy Groups' }), grpOverIn])
+          ]),
+          el('div', { class: 'grid-3' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'NAS Client Name' }), clientIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'NAS Client IP' }), ipIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Remote Addr (rem_addr)' }), remIn])
+          ]),
+          el('div', { class: 'grid-2' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Authorization Mode' }), modeSel]),
+            el('label', { class: 'field' }, [el('span', { text: 'Service' }), svcIn])
+          ]),
+          el('div', { class: 'grid-2' }, [
+            el('label', { class: 'field' }, [el('span', { text: 'Command (when cmd mode)' }), cmdIn]),
+            el('label', { class: 'field' }, [el('span', { text: 'Command Args (space-separated)' }), argsIn])
+          ]),
+          el('button', { type: 'submit', class: 'btn btn-primary', text: 'Simulate Policy Decision' })
+        ]);
+
+        content.appendChild(el('div', { class: 'grid-2' }, [
+          simForm,
+          el('div', { class: 'card stack' }, [
+            el('h3', { class: 'card-title', text: 'Simulation Result' }),
+            simResult
+          ])
+        ]));
+      }
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== AUDIT & ACCOUNTING ==================== */
+  function buildAuditQuery(includePaging) {
+    var f = state.auditFilter;
+    var parts = [];
+    if (f.kind) parts.push('kind=' + encodeURIComponent(f.kind));
+    if (f.status) parts.push('status=' + encodeURIComponent(f.status));
+    if (f.user) parts.push('user=' + encodeURIComponent(f.user));
+    if (f.client) parts.push('client=' + encodeURIComponent(f.client));
+    if (f.q) parts.push('q=' + encodeURIComponent(f.q));
+    if (includePaging) {
+      parts.push('limit=' + encodeURIComponent(f.limit));
+      parts.push('offset=' + encodeURIComponent(f.offset));
+    }
+    return parts.length ? ('?' + parts.join('&')) : '';
+  }
+
+  function renderAudit() {
+    byId('view-title').textContent = 'Audit & Accounting Explorer';
+    byId('view-subtitle').textContent = 'SQLite-backed RFC 8907 authentication, authorization, command accounting, and system log';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading audit log...</div>';
+
+    api('GET', '/api/v1/audit' + buildAuditQuery(true)).then(function(d) {
+      content.innerHTML = '';
+      var f = state.auditFilter;
+      var kindSel = el('select', { style: 'width:120px' }, [
+        el('option', { value: '', text: 'All kinds' }),
+        el('option', { value: 'authen', text: 'authen' }),
+        el('option', { value: 'author', text: 'author' }),
+        el('option', { value: 'acct', text: 'acct' }),
+        el('option', { value: 'system', text: 'system' })
+      ]);
+      kindSel.value = f.kind;
+      var stSel = el('select', { style: 'width:130px' }, [
+        el('option', { value: '', text: 'All statuses' }),
+        el('option', { value: 'pass', text: 'pass' }),
+        el('option', { value: 'pass_add', text: 'pass_add' }),
+        el('option', { value: 'pass_repl', text: 'pass_repl' }),
+        el('option', { value: 'fail', text: 'fail' }),
+        el('option', { value: 'error', text: 'error' })
+      ]);
+      stSel.value = f.status;
+      var userIn = el('input', { type: 'text', value: f.user, placeholder: 'User', style: 'width:130px' });
+      var clientIn = el('input', { type: 'text', value: f.client, placeholder: 'NAS Client', style: 'width:140px' });
+      var qIn = el('input', { type: 'text', value: f.q, placeholder: 'Search detail / commands...', style: 'width:210px' });
+
+      function applyFilter() {
+        f.kind = kindSel.value;
+        f.status = stSel.value;
+        f.user = userIn.value.trim();
+        f.client = clientIn.value.trim();
+        f.q = qIn.value.trim();
+        f.offset = 0;
+        renderAudit();
+      }
+
+      var filterBar = el('form', { class: 'row', onsubmit: function(ev) { ev.preventDefault(); applyFilter(); } }, [
+        kindSel, stSel, userIn, clientIn, qIn,
+        el('button', { type: 'submit', class: 'btn btn-primary btn-sm', text: 'Filter' }),
+        el('button', { type: 'button', class: 'btn btn-sm', text: 'Reset', onclick: function() {
+          state.auditFilter = { kind: '', status: '', user: '', client: '', q: '', limit: 50, offset: 0 };
+          renderAudit();
+        } }),
+        el('a', { class: 'btn btn-secondary btn-sm', href: '/api/v1/audit/export.csv' + buildAuditQuery(false), style: 'text-decoration:none', text: 'Export CSV' })
+      ]);
+
+      var rows = (d.items || []).map(function(ev) {
+        return el('tr', { class: 'clickable', onclick: function() { showAuditDetail(ev); } }, [
+          el('td', { class: 'mono muted small-text', text: ev.ts }),
+          el('td', null, [kindBadge(ev.kind)]),
+          el('td', null, [statusBadge(ev.status)]),
+          el('td', { class: 'mono', text: ev.username || '-' }),
+          el('td', { class: 'mono', text: ev.client_name || ev.client_ip || '-' }),
+          el('td', { class: 'mono small-text', text: ev.action || ev.service || '-' }),
+          el('td', { class: 'mono small-text', text: ev.detail || (ev.args && ev.args.join(' ')) || '' })
+        ]);
+      });
+
+      var startNum = d.total === 0 ? 0 : (d.offset + 1);
+      var endNum = Math.min(d.total, d.offset + (d.items || []).length);
+      var pager = el('div', { class: 'row-between' }, [
+        el('span', { class: 'muted small-text', text: 'Showing ' + startNum + '-' + endNum + ' of ' + d.total + ' events (click any row for JSON detail)' }),
+        el('div', { class: 'row' }, [
+          el('button', { class: 'btn btn-sm', disabled: d.offset === 0, text: 'Prev', onclick: function() {
+            f.offset = Math.max(0, f.offset - f.limit);
+            renderAudit();
+          } }),
+          el('button', { class: 'btn btn-sm', disabled: endNum >= d.total, text: 'Next', onclick: function() {
+            f.offset = f.offset + f.limit;
+            renderAudit();
+          } })
+        ])
+      ]);
+
+      content.appendChild(el('div', { class: 'card stack' }, [
+        filterBar,
+        el('div', { class: 'table-wrap' }, [
+          el('table', null, [
+            el('thead', null, [el('tr', null, [
+              el('th', { text: 'Timestamp (UTC)' }), el('th', { text: 'Kind' }), el('th', { text: 'Status' }),
+              el('th', { text: 'User' }), el('th', { text: 'NAS Client' }), el('th', { text: 'Action' }), el('th', { text: 'Detail / Command' })
+            ])]),
+            el('tbody', null, rows.length ? rows : [el('tr', null, [el('td', { colspan: '7', class: 'muted', text: 'No matching audit events.' })])])
+          ])
+        ]),
+        pager
+      ]));
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== CONFIG & REVISIONS ==================== */
+  function computeLineDiff(oldTxt, newTxt) {
+    var a = String(oldTxt || '').split('\\n');
+    var b = String(newTxt || '').split('\\n');
+    var out = el('div', { class: 'diff-box' });
+    var maxL = Math.max(a.length, b.length);
+    var changes = 0;
+    for (var i = 0; i < maxL; i++) {
+      var la = i < a.length ? a[i] : null;
+      var lb = i < b.length ? b[i] : null;
+      if (la === lb) {
+        out.appendChild(el('span', { class: 'diff-ctx', text: '  ' + la }));
+      } else {
+        changes++;
+        if (la !== null) out.appendChild(el('span', { class: 'diff-del', text: '- ' + la }));
+        if (lb !== null) out.appendChild(el('span', { class: 'diff-add', text: '+ ' + lb }));
+      }
+    }
+    if (changes === 0) {
+      out.innerHTML = '';
+      out.appendChild(el('span', { class: 'diff-ctx', text: '(No differences)' }));
+    }
+    return out;
+  }
+
+  function renderConfig() {
+    byId('view-title').textContent = 'Configuration & Revisions';
+    byId('view-subtitle').textContent = 'Validate, diff, hot-reload TOML configuration, and roll back to prior snapshots';
+    var content = byId('content');
+    content.innerHTML = '<div class=\"muted\">Loading configuration...</div>';
+
+    var revReq = api('GET', '/api/v1/config/revisions');
+    var cfgReq = state.role === 'admin' ? api('GET', '/api/v1/config') : Promise.resolve(null);
+
+    Promise.all([cfgReq, revReq]).then(function(pair) {
+      var cfg = pair[0];
+      var revs = (pair[1] && pair[1].revisions) || [];
+      content.innerHTML = '';
+
+      if (cfg) {
+        state.liveConfigToml = cfg.toml || '';
+        var editor = el('textarea', { class: 'code-editor', value: cfg.toml || '', disabled: !canWrite() });
+        var commentIn = el('input', { type: 'text', placeholder: 'Change comment (stored in revision history)', disabled: !canWrite() });
+        var feedback = el('div');
+
+        content.appendChild(el('div', { class: 'card stack' }, [
+          el('div', { class: 'card-head' }, [
+            el('div', null, [
+              el('h3', { class: 'card-title', text: 'Live TOML Configuration' }),
+              el('div', { class: 'muted small-text mono', text: (cfg.config_path ? ('File: ' + cfg.config_path) : 'In-memory config') + ' · reloads: ' + cfg.reload_count })
+            ]),
+            el('div', { class: 'row' }, [
+              el('button', { class: 'btn btn-sm', text: 'Validate', onclick: function() {
+                api('POST', '/api/v1/config/validate', { toml: editor.value }).then(function(r) {
+                  feedback.innerHTML = '';
+                  if (r.valid) {
+                    var s = r.summary;
+                    feedback.appendChild(el('div', { class: 'alert alert-ok', text: 'Valid TOML — ' + s.listeners + ' listeners, ' + s.clients + ' clients, ' + s.users + ' users, ' + s.groups + ' groups' + (s.ldap_configured ? ', LDAP enabled' : '') }));
+                  } else {
+                    feedback.appendChild(el('div', { class: 'alert alert-danger', text: r.error }));
+                  }
+                }).catch(function(e) { toast(e.message, 'err'); });
+              } }),
+              el('button', { class: 'btn btn-sm', text: 'Diff vs Live', onclick: function() {
+                openModal('Diff vs Current Live Config', computeLineDiff(state.liveConfigToml, editor.value));
+              } }),
+              canWrite() ? el('button', { class: 'btn btn-primary btn-sm', text: 'Apply & Hot-Reload', onclick: function() {
+                api('POST', '/api/v1/config/apply', { toml: editor.value, comment: commentIn.value.trim() }).then(function(r) {
+                  toast('Applied config revision #' + r.revision_id + ' (reload #' + r.reload_count + ')', 'ok');
+                  renderConfig();
+                }).catch(function(e) {
+                  feedback.innerHTML = '';
+                  feedback.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+                });
+              } }) : null
+            ])
+          ]),
+          feedback,
+          canWrite() ? commentIn : null,
+          editor
+        ]));
+      } else {
+        content.appendChild(el('div', { class: 'alert alert-warn', text: 'Signed in as Auditor — raw TOML viewing and editing require the Admin role.' }));
+      }
+
+      var rrows = revs.map(function(r) {
+        var actions = el('div', { class: 'row' });
+        if (state.role === 'admin') {
+          actions.appendChild(el('button', { class: 'btn btn-sm', text: 'Inspect', onclick: function() {
+            api('GET', '/api/v1/config/revisions/' + r.id).then(function(full) {
+              var box = el('div', { class: 'stack' }, [
+                el('div', { class: 'muted small-text', text: full.ts + ' by ' + full.author + ' — ' + full.comment }),
+                el('pre', { class: 'json-pre', text: full.toml })
+              ]);
+              openModal('Revision #' + full.id, box);
+            }).catch(function(e) { toast(e.message, 'err'); });
+          } }));
+          if (canWrite()) {
+            actions.appendChild(el('button', { class: 'btn btn-danger btn-sm', text: 'Rollback', onclick: function() {
+              if (!window.confirm('Roll back live TACACS+ config to revision #' + r.id + '?')) return;
+              api('POST', '/api/v1/config/revisions/' + r.id + '/rollback', {}).then(function(res) {
+                toast('Rolled back to #' + r.id + ' (new rev #' + res.revision_id + ')', 'ok');
+                renderConfig();
+              }).catch(function(e) { toast(e.message, 'err'); });
+            } }));
+          }
+        }
+        return el('tr', null, [
+          el('td', { class: 'mono', text: '#' + r.id }),
+          el('td', { class: 'mono small-text muted', text: r.ts }),
+          el('td', { text: r.author }),
+          el('td', { text: r.comment }),
+          el('td', { class: 'mono small-text muted', text: r.size_bytes + ' B' }),
+          el('td', null, [actions])
+        ]);
+      });
+
+      content.appendChild(el('div', { class: 'card' }, [
+        el('div', { class: 'card-head' }, [el('h3', { class: 'card-title', text: 'Configuration Revision History' })]),
+        el('div', { class: 'table-wrap' }, [
+          el('table', null, [
+            el('thead', null, [el('tr', null, [
+              el('th', { text: 'Rev' }), el('th', { text: 'Timestamp (UTC)' }), el('th', { text: 'Author' }),
+              el('th', { text: 'Comment' }), el('th', { text: 'Size' }), el('th', { text: 'Actions' })
+            ])]),
+            el('tbody', null, rrows.length ? rrows : [el('tr', null, [el('td', { colspan: '6', class: 'muted', text: 'No revisions recorded yet.' })])])
+          ])
+        ])
+      ]));
+    }).catch(function(e) {
+      content.innerHTML = '';
+      content.appendChild(el('div', { class: 'alert alert-danger', text: e.message }));
+    });
+  }
+
+  /* ==================== ROUTER & SESSION ==================== */
+  function renderCurrentView() {
+    var items = byId('nav-list').querySelectorAll('.nav-item');
+    items.forEach(function(b) {
+      b.classList.toggle('active', b.getAttribute('data-view') === state.view);
+    });
+    if (state.view === 'dashboard') renderDashboard();
+    else if (state.view === 'inventory') renderInventory();
+    else if (state.view === 'users') renderUsers();
+    else if (state.view === 'policy') renderPolicy();
+    else if (state.view === 'audit') renderAudit();
+    else if (state.view === 'config') renderConfig();
+  }
+
+  function showLogin() {
+    disconnectSse();
+    byId('app-view').classList.add('hidden');
+    byId('login-view').classList.remove('hidden');
+  }
+
+  function showApp(session) {
+    state.user = session.user;
+    state.role = session.role;
+    state.csrf = session.csrf;
+    state.readOnly = Boolean(session.read_only);
+    byId('cur-user').textContent = state.user;
+    byId('cur-role').textContent = state.role;
+    byId('readonly-badge').classList.toggle('hidden', !state.readOnly);
+    byId('auditor-badge').classList.toggle('hidden', state.role !== 'auditor');
+    byId('login-view').classList.add('hidden');
+    byId('app-view').classList.remove('hidden');
+    connectSse();
+    renderCurrentView();
+  }
+
+  function initTheme() {
+    var saved = localStorage.getItem('blood_acs_theme') || 'dark';
+    document.documentElement.setAttribute('data-theme', saved);
+    byId('theme-btn').addEventListener('click', function() {
+      var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      var next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('blood_acs_theme', next);
+    });
+  }
+
+  function boot() {
+    initTheme();
+    byId('modal-close').addEventListener('click', closeModal);
+    byId('modal-backdrop').addEventListener('click', function(ev) { if (ev.target === byId('modal-backdrop')) closeModal(); });
+    byId('refresh-btn').addEventListener('click', renderCurrentView);
+    byId('nav-list').addEventListener('click', function(ev) {
+      var btn = ev.target.closest('.nav-item');
+      if (!btn) return;
+      state.view = btn.getAttribute('data-view');
+      renderCurrentView();
+    });
+    byId('logout-btn').addEventListener('click', function() {
+      api('POST', '/api/v1/auth/logout', {}).finally(function() { showLogin(); });
+    });
+    byId('login-form').addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      var errEl = byId('login-error');
+      errEl.classList.add('hidden');
+      api('POST', '/api/v1/auth/login', {
+        username: byId('login-user').value.trim(),
+        password: byId('login-pass').value
+      }).then(function(sess) {
+        byId('login-pass').value = '';
+        showApp(sess);
+      }).catch(function(e) {
+        errEl.textContent = e.message;
+        errEl.classList.remove('hidden');
+      });
+    });
+
+    api('GET', '/api/v1/auth/me').then(function(sess) {
+      showApp(sess);
+    }).catch(function() {
+      showLogin();
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', boot);
+})();
+"

@@ -12,6 +12,7 @@ test "cli supports --version, --help, --hash-password, and rejects bad flags" {
         assert run_cli(["--version"]) == 0u8
         assert run_cli(["--help"]) == 0u8
         assert run_cli(["--hash-password", "test-secret", "--algo", "pbkdf2"]) == 0u8
+        assert run_cli(["--web-bind"]) == 2u8
         assert run_cli(["--unknown-flag"]) == 2u8
         assert run_cli([]) == 2u8
     }

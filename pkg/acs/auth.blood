@@ -396,6 +396,125 @@ priv fn describe_ad_subcode(code: net.ldap.AdBindSubcode) -> str {
     }
 }
 
+/// Live LDAPv3 / Active Directory connectivity, Root DSE, and optional user lookup probe
+/// (used by the Web UI "Test LDAP Connection" action).
+pub fn probe_ldap_connection(
+    ldap: LdapConfig,
+    test_username: str,
+) -> LdapProbeResult needs {
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+} {
+    let targets: Vec<net.ldap.ClientOptions> = match try build_ldap_targets(ldap) {
+        .Ok(t) => t,
+        .Err(e) => return LdapProbeResult { detail: "target resolution failed: ${std.text.show(e)}" },
+    }
+    let client: net.ldap.Client = match try net.ldap.Client.connect_any(targets.view_of()) {
+        .Ok(c) => move c,
+        .Err(e) => return LdapProbeResult { detail: "connect failed: ${std.text.show(e)}" },
+    }
+    defer client.unbind_and_close()
+
+    let tls_active: bool = client.is_tls()
+    let dse: net.ldap.RootDse = match try client.root_dse() {
+        .Ok(d) => d,
+        .Err(_) => net.ldap.RootDse {},
+    }
+    let dnc: str = match dse.default_naming_context {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+
+    let service_bind_ok: bool = true
+    if !ldap.bind_dn.is_empty() {
+        match try client.simple_bind(ldap.bind_dn, ldap.bind_password) {
+            .Ok(br) => {
+                if !br.is_ok() {
+                    return LdapProbeResult {
+                        connected: true,
+                        tls_active,
+                        is_active_directory: dse.is_active_directory(),
+                        supports_start_tls: dse.supports_start_tls(),
+                        supports_paged_results: dse.supports_paged_results(),
+                        supports_password_modify: dse.supports_password_modify(),
+                        default_naming_context: dnc,
+                        service_bind_ok: false,
+                        detail: "service bind failed (${std.text.show(br.code)}): ${br.diagnostic}",
+                    }
+                }
+            },
+            .Err(e) => return LdapProbeResult {
+                connected: true,
+                tls_active,
+                is_active_directory: dse.is_active_directory(),
+                supports_start_tls: dse.supports_start_tls(),
+                supports_paged_results: dse.supports_paged_results(),
+                supports_password_modify: dse.supports_password_modify(),
+                default_naming_context: dnc,
+                service_bind_ok: false,
+                detail: "service bind error: ${std.text.show(e)}",
+            },
+        }
+    }
+
+    if test_username.is_empty() {
+        return LdapProbeResult {
+            connected: true,
+            tls_active,
+            is_active_directory: dse.is_active_directory(),
+            supports_start_tls: dse.supports_start_tls(),
+            supports_paged_results: dse.supports_paged_results(),
+            supports_password_modify: dse.supports_password_modify(),
+            default_naming_context: dnc,
+            service_bind_ok,
+            detail: "connected and bound successfully",
+        }
+    }
+
+    match try ldap_search_user_and_groups(mut client, ldap, test_username) {
+        .Ok(.Some(id)) => LdapProbeResult {
+            connected: true,
+            tls_active,
+            is_active_directory: dse.is_active_directory(),
+            supports_start_tls: dse.supports_start_tls(),
+            supports_paged_results: dse.supports_paged_results(),
+            supports_password_modify: dse.supports_password_modify(),
+            default_naming_context: dnc,
+            service_bind_ok,
+            lookup_user: test_username.clone(),
+            user_found: true,
+            user_dn: id.dn,
+            user_disabled: id.disabled,
+            mapped_groups: id.groups,
+            detail: "user found",
+        },
+        .Ok(.None) => LdapProbeResult {
+            connected: true,
+            tls_active,
+            is_active_directory: dse.is_active_directory(),
+            supports_start_tls: dse.supports_start_tls(),
+            supports_paged_results: dse.supports_paged_results(),
+            supports_password_modify: dse.supports_password_modify(),
+            default_naming_context: dnc,
+            service_bind_ok,
+            lookup_user: test_username.clone(),
+            user_found: false,
+            detail: "connected and bound, but user '${test_username}' was not found",
+        },
+        .Err(e) => LdapProbeResult {
+            connected: true,
+            tls_active,
+            is_active_directory: dse.is_active_directory(),
+            supports_start_tls: dse.supports_start_tls(),
+            supports_paged_results: dse.supports_paged_results(),
+            supports_password_modify: dse.supports_password_modify(),
+            default_naming_context: dnc,
+            service_bind_ok,
+            lookup_user: test_username.clone(),
+            detail: "user search error: ${std.text.show(e)}",
+        },
+    }
+}
+
 /// Live LDAPv3 / Active Directory implementation of [[Directory]] over `net.ldap`.
 pub layer Directory.Live: Directory needs {
     std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots

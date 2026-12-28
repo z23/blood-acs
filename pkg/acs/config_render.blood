@@ -1,0 +1,362 @@
+/// Canonical TOML serializer for [[Config]] (`namespace acs`).
+///
+/// Used by the optional Web UI when saving structured inventory/user/group/LDAP edits back to
+/// TOML, generating config diffs, and recording revision snapshots. Pure Blood, zero capabilities.
+namespace acs
+
+priv fn toml_quote(s: str) -> str {
+    let b: [u8] = s
+    let out: str = "\""
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 0x22u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if c == 0x5cu8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if c == 0x0au8 {
+            out.push("\\n")
+            i += 1u64
+        } else if c == 0x0du8 {
+            out.push("\\r")
+            i += 1u64
+        } else if c == 0x09u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if c < 0x20u8 || c == 0x7fu8 {
+            let hi: u8 = (c >> 4u8) & 0x0fu8
+            let lo: u8 = c & 0x0fu8
+            out.push("\\u00")
+            out.push_byte((if hi < 10u8 { 0x30u8 + hi } else { 0x61u8 + hi - 10u8 }) & 0x7fu8)
+            out.push_byte((if lo < 10u8 { 0x30u8 + lo } else { 0x61u8 + lo - 10u8 }) & 0x7fu8)
+            i += 1u64
+        } else if c < 0x80u8 {
+            out.push_byte(c & 0x7fu8)
+            i += 1u64
+        } else {
+            let start: u64 = i
+            i += 1u64
+            while i < b.len() && b[i] >= 0x80u8 { i += 1u64 }
+            out.push(s[start..i])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn toml_str_array(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(toml_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Formats a [[Cidr]] as canonical `"<ip>/<prefix_len>"`.
+pub fn Cidr.text(c: Cidr) -> str {
+    "${c.ip.text()}/${c.prefix_len}"
+}
+
+priv fn toml_cidr_array(cidrs: [Cidr]) -> str {
+    let out: str = "["
+    for i in 0..cidrs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(toml_quote(cidrs[i].text()))
+    }
+    out.push("]")
+    out
+}
+
+/// Formats a [[PasswordSpec]] into its canonical TOML configuration string.
+pub fn PasswordSpec.to_config_str(spec: PasswordSpec) -> str {
+    match spec {
+        .Argon2id { phc } => phc.clone(),
+        .Pbkdf2Sha256 { phc } => phc.clone(),
+        .Sha256Salted { phc } => phc.clone(),
+        .Clear { value } => "clear:${value}",
+        .Ldap => "ldap",
+        .Deny => "deny",
+    }
+}
+
+/// Returns a short display label for the password algorithm (never reveals the secret/hash).
+pub fn PasswordSpec.kind_label(spec: PasswordSpec) -> str {
+    match spec {
+        .Argon2id { .. } => "argon2id",
+        .Pbkdf2Sha256 { .. } => "pbkdf2-sha256",
+        .Sha256Salted { .. } => "sha256",
+        .Clear { .. } => "clear",
+        .Ldap => "ldap",
+        .Deny => "deny",
+    }
+}
+
+priv fn format_hhmm_u16(mins: u16) -> str {
+    let hh: i64 = (mins / 60u16).to_i64()
+    let mm: i64 = (mins % 60u16).to_i64()
+    let out: str = ""
+    push_2digits(mut out, hh)
+    out.push(":")
+    push_2digits(mut out, mm)
+    out
+}
+
+priv fn format_days_mask(mask: u8) -> str {
+    if mask == 0x7fu8 { return "*" }
+    if mask == 0x3eu8 { return "mon-fri" }
+    if mask == 0x41u8 { return "sun,sat" }
+    let names: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    let out: str = ""
+    for i in 0..7u8 {
+        if (mask & (1u8 << i)) != 0u8 {
+            if !out.is_empty() { out.push(",") }
+            out.push(names[i.to_u64()])
+        }
+    }
+    out
+}
+
+priv fn bool_toml(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn tls_mode_str(m: net.ldap.TlsMode) -> str {
+    match m {
+        .Plain => "plain",
+        .StartTls => "starttls",
+        .Ldaps => "ldaps",
+    }
+}
+
+/// Serializes `config` into canonical TOML that round-trips cleanly through [[parse_config]].
+pub fn render_config_toml(config: Config) -> str {
+    let out: str = ""
+    if !config.welcome_banner.is_empty() {
+        out.push("welcome_banner = ${toml_quote(config.welcome_banner)}\n")
+    }
+    out.push("reject_banner = ${toml_quote(config.reject_banner)}\n\n")
+
+    out.push("[limits]\n")
+    out.push("max_connections = ${config.limits.max_connections}\n")
+    out.push("max_sessions_per_conn = ${config.limits.max_sessions_per_conn}\n")
+    out.push("idle_timeout_ms = ${config.limits.idle_timeout_ms}\n")
+    out.push("read_timeout_ms = ${config.limits.read_timeout_ms}\n")
+    out.push("write_timeout_ms = ${config.limits.write_timeout_ms}\n")
+    out.push("auth_fail_delay_ms = ${config.limits.auth_fail_delay_ms}\n")
+    out.push("max_auth_attempts = ${config.limits.max_auth_attempts}\n")
+    out.push("max_buffer_len = ${config.limits.max_buffer_len}\n")
+
+    for i in 0..config.listeners.len() {
+        let l: Listener = config.listeners[i]
+        out.push("\n[[listener]]\n")
+        out.push("name = ${toml_quote(l.name)}\n")
+        out.push("bind = ${toml_quote(l.bind.text())}\n")
+        out.push("tls = ${bool_toml(l.tls)}\n")
+        if !l.cert_pem_path.is_empty() {
+            out.push("cert_pem = ${toml_quote(l.cert_pem_path)}\n")
+        }
+        if !l.key_pem_path.is_empty() {
+            out.push("key_pem = ${toml_quote(l.key_pem_path)}\n")
+        }
+        out.push("single_connect = ${bool_toml(l.single_connect)}\n")
+        if l.allow_unencrypted {
+            out.push("allow_unencrypted = true\n")
+        }
+    }
+
+    for i in 0..config.clients.len() {
+        let c: NasClient = config.clients[i]
+        out.push("\n[[client]]\n")
+        out.push("name = ${toml_quote(c.name)}\n")
+        out.push("cidrs = ${toml_cidr_array(c.cidrs.view_of())}\n")
+        if !c.secret.is_empty() {
+            out.push("secret = ${toml_quote(c.secret)}\n")
+        }
+        if c.single_connect is .Some(sc) {
+            out.push("single_connect = ${bool_toml(sc)}\n")
+        }
+        if !c.welcome_banner.is_empty() {
+            out.push("welcome_banner = ${toml_quote(c.welcome_banner)}\n")
+        }
+        if !c.reject_banner.is_empty() {
+            out.push("reject_banner = ${toml_quote(c.reject_banner)}\n")
+        }
+    }
+
+    if config.ldap is .Some(lc) {
+        out.push("\n[ldap]\n")
+        out.push("urls = ${toml_str_array(lc.urls.view_of())}\n")
+        out.push("tls_mode = ${toml_quote(tls_mode_str(lc.tls_mode))}\n")
+        if lc.ca_pem_path is .Some(cp) {
+            out.push("ca_pem = ${toml_quote(cp)}\n")
+        }
+        out.push("timeout_ms = ${lc.timeout_ms}\n")
+        if !lc.bind_dn.is_empty() {
+            out.push("bind_dn = ${toml_quote(lc.bind_dn)}\n")
+        }
+        if !lc.bind_password.is_empty() {
+            out.push("bind_password = ${toml_quote(lc.bind_password)}\n")
+        }
+        out.push("base_dn = ${toml_quote(lc.base_dn)}\n")
+        out.push("user_filter = ${toml_quote(lc.user_filter)}\n")
+        out.push("group_attr = ${toml_quote(lc.group_attr)}\n")
+        out.push("ad_nested_groups = ${bool_toml(lc.ad_nested_groups)}\n")
+        if lc.group_base_dn is .Some(gb) {
+            out.push("group_base_dn = ${toml_quote(gb)}\n")
+        }
+        if lc.group_filter is .Some(gf) {
+            out.push("group_filter = ${toml_quote(gf)}\n")
+        }
+        out.push("check_ad_uac = ${bool_toml(lc.check_ad_uac)}\n")
+        out.push("allow_password_change = ${bool_toml(lc.allow_password_change)}\n")
+        out.push("cache_ttl_secs = ${lc.cache_ttl_secs}\n")
+        if !lc.default_groups.is_empty() {
+            out.push("default_groups = ${toml_str_array(lc.default_groups.view_of())}\n")
+        }
+        for i in 0..lc.group_map.len() {
+            let gm: GroupMapping = lc.group_map[i]
+            out.push("\n[[ldap.group_map]]\n")
+            out.push("ldap = ${toml_quote(gm.ldap_group)}\n")
+            out.push("group = ${toml_quote(gm.policy_group)}\n")
+        }
+    }
+
+    for i in 0..config.groups.len() {
+        let g: PolicyGroup = config.groups[i]
+        out.push("\n[[group]]\n")
+        out.push("name = ${toml_quote(g.name)}\n")
+        if !g.parent_groups.is_empty() {
+            out.push("parents = ${toml_str_array(g.parent_groups.view_of())}\n")
+        }
+        if g.priv_lvl is .Some(pl) {
+            out.push("priv_lvl = ${pl}\n")
+        }
+        if g.enable_password is .Some(ep) {
+            out.push("enable_password = ${toml_quote(ep.to_config_str())}\n")
+        }
+        out.push("default_cmd_permit = ${bool_toml(g.default_cmd_permit)}\n")
+        if !g.allowed_clients.is_empty() {
+            out.push("allowed_clients = ${toml_str_array(g.allowed_clients.view_of())}\n")
+        }
+        if !g.allowed_rem_cidrs.is_empty() {
+            out.push("allowed_rem_cidrs = ${toml_cidr_array(g.allowed_rem_cidrs.view_of())}\n")
+        }
+        if g.time_window is .Some(tw) {
+            let ds: str = format_days_mask(tw.days_mask)
+            let ss: str = format_hhmm_u16(tw.start_minute)
+            let es: str = format_hhmm_u16(tw.end_minute)
+            out.push("time_window = { days = ${toml_quote(ds)}, start = ${toml_quote(ss)}, end = ${toml_quote(es)} }\n")
+        }
+        for j in 0..g.services.len() {
+            let sr: ServiceRule = g.services[j]
+            out.push("\n[[group.service]]\n")
+            out.push("name = ${toml_quote(sr.service)}\n")
+            if sr.protocol is .Some(pr) {
+                out.push("protocol = ${toml_quote(pr)}\n")
+            }
+            out.push("default_permit = ${bool_toml(sr.default_permit)}\n")
+            if !sr.set_attrs.is_empty() {
+                let formatted: Vec<str> = net.tacacs.format_av_pairs(sr.set_attrs)
+                out.push("set = ${toml_str_array(formatted.view_of())}\n")
+            }
+        }
+        for j in 0..g.cmd_rules.len() {
+            let cr: CmdRule = g.cmd_rules[j]
+            let act: str = match cr.action { .Permit => "permit", .Deny => "deny" }
+            out.push("\n[[group.cmd]]\n")
+            out.push("cmd = ${toml_quote(cr.cmd_pattern)}\n")
+            if !cr.arg_patterns.is_empty() {
+                out.push("args = ${toml_str_array(cr.arg_patterns.view_of())}\n")
+            }
+            out.push("action = ${toml_quote(act)}\n")
+            if !cr.message.is_empty() {
+                out.push("message = ${toml_quote(cr.message)}\n")
+            }
+            if !cr.add_attrs.is_empty() {
+                let formatted: Vec<str> = net.tacacs.format_av_pairs(cr.add_attrs)
+                out.push("add = ${toml_str_array(formatted.view_of())}\n")
+            }
+        }
+    }
+
+    for i in 0..config.users.len() {
+        let u: LocalUser = config.users[i]
+        out.push("\n[[user]]\n")
+        out.push("username = ${toml_quote(u.username)}\n")
+        out.push("password = ${toml_quote(u.password.to_config_str())}\n")
+        if u.enable_password is .Some(ep) {
+            out.push("enable_password = ${toml_quote(ep.to_config_str())}\n")
+        }
+        if !u.groups.is_empty() {
+            out.push("groups = ${toml_str_array(u.groups.view_of())}\n")
+        }
+        if u.priv_lvl is .Some(pl) {
+            out.push("priv_lvl = ${pl}\n")
+        }
+        if u.disabled {
+            out.push("disabled = true\n")
+        }
+        if u.expires_unix is .Some(ex) {
+            out.push("expires_unix = ${ex}\n")
+        }
+        if !u.source_cidrs.is_empty() {
+            out.push("source_cidrs = ${toml_cidr_array(u.source_cidrs.view_of())}\n")
+        }
+        if u.default_service_permit {
+            out.push("default_service_permit = true\n")
+        }
+    }
+
+    out.push("\n[accounting]\n")
+    if config.accounting.jsonl_path is .Some(jp) {
+        out.push("jsonl = ${toml_quote(jp)}\n")
+    }
+    if config.accounting.syslog_addr is .Some(sa) {
+        let scheme: str = match config.accounting.syslog_transport {
+            .Udp => "udp://",
+            .TcpOctet => "tcp://",
+            .TcpNewline => "tcp-newline://",
+        }
+        out.push("syslog = ${toml_quote("${scheme}${sa.text()}")}\n")
+    }
+    out.push("syslog_facility = ${toml_quote(config.accounting.syslog_facility.name())}\n")
+    out.push("app_name = ${toml_quote(config.accounting.app_name)}\n")
+    out.push("hostname = ${toml_quote(config.accounting.hostname)}\n")
+    out.push("log_authen = ${bool_toml(config.accounting.log_authen)}\n")
+    out.push("log_author = ${bool_toml(config.accounting.log_author)}\n")
+    out.push("log_acct = ${bool_toml(config.accounting.log_acct)}\n")
+
+    if config.web is .Some(wc) {
+        out.push("\n[web]\n")
+        out.push("enabled = ${bool_toml(wc.enabled)}\n")
+        out.push("bind = ${toml_quote(wc.bind.text())}\n")
+        out.push("tls = ${bool_toml(wc.tls)}\n")
+        if !wc.cert_pem_path.is_empty() {
+            out.push("cert_pem = ${toml_quote(wc.cert_pem_path)}\n")
+        }
+        if !wc.key_pem_path.is_empty() {
+            out.push("key_pem = ${toml_quote(wc.key_pem_path)}\n")
+        }
+        out.push("db_path = ${toml_quote(wc.db_path)}\n")
+        out.push("read_only = ${bool_toml(wc.read_only)}\n")
+        if !wc.session_secret.is_empty() {
+            out.push("session_secret = ${toml_quote(wc.session_secret)}\n")
+        }
+        out.push("session_ttl_secs = ${wc.session_ttl_secs}\n")
+        if !wc.ldap_admin_groups.is_empty() {
+            out.push("ldap_admin_groups = ${toml_str_array(wc.ldap_admin_groups.view_of())}\n")
+        }
+        for i in 0..wc.admins.len() {
+            let a: WebAdmin = wc.admins[i]
+            out.push("\n[[web.admin]]\n")
+            out.push("username = ${toml_quote(a.username)}\n")
+            out.push("password = ${toml_quote(a.password.to_config_str())}\n")
+            out.push("role = ${toml_quote(a.role.label())}\n")
+        }
+    }
+    out
+}

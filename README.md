@@ -23,6 +23,11 @@ Zero C source files. Zero `std.Unsafe`. Linear socket/TLS handles, bounded worke
   - `${ENV_VAR}` interpolation keeps shared secrets and bind passwords out of config files.
 - **Accounting & Audit Logging**
   - Structured JSONL append log (`std.json.Writer`) and **RFC 5424 Syslog** (`[tacacs@32473 ...]`) over UDP or RFC 6587 TCP (`net.syslog`).
+- **Optional Zero-Build Embedded Web UI (`[web]`)**
+  - Opt-in single-binary Network Ops console served directly by `blood-acs` over pure-Blood HTTP/1.1 + optional TLS 1.3 (`pkg/http`, `pkg/tls`) — zero Node/npm build step, zero external CDN dependencies, zero overhead when disabled.
+  - Pure-Blood SQLite 3 WAL store (`pkg/bsqlite`) for filterable audit/accounting history + CSV export, versioned TOML config revisions + one-click rollback, and NAS inventory metadata (`vendor`, `site`, `notes`, live hit counts).
+  - Live Server-Sent Events (`EventSource` via `http.SseHub`) audit stream, NAS Inventory CRUD, Local Users with server-side Argon2id/PBKDF2 hashing, LDAP/AD config + live RootDSE/bind/user-lookup probe tester, RBAC Policy Group editor + interactive **Policy Simulator** (dry-run `acs.authorize_request`), and TOML Editor with Validate / Diff / Hot-Reload.
+  - Security: `HttpOnly; SameSite=Strict` keyed-BLAKE3 signed session cookies, constant-time `X-CSRF-Token` validation, strict CSP/frame headers, `admin` vs `auditor` roles, brute-force login lockout, and `--web-readonly` GitOps mode.
 - **Daemon Lifecycle**
   - Bounded `std.sync.Channel` worker pool per listener, `SIGHUP` live configuration reload (atomically swaps validated config & flushes LDAP cache; retains previous valid config on error), and `SIGINT`/`SIGTERM` graceful draining.
 
@@ -46,8 +51,9 @@ ACS_CORE_SECRET=s3cr3t ./blood-acs --config examples/blood-acs.toml
 
 ## Workspace Layout
 
-- `pkg/acs` (`acs`): Shared AAA engine & TACACS+ protocol library (`types`, `cidr`, `password`, `config`, `policy`, `auth`, `audit`, `session`, `listener`) plus unit, property, and live TCP/TLS/LDAP loopback tests.
-- `cmd/blood-acs` (`blood_acs`): CLI daemon binary (`--config`, `--check`, `--hash-password`, `--version`).
+- `pkg/acs` (`acs`): Shared AAA engine & TACACS+ protocol library (`types`, `cidr`, `password`, `config`, `config_render`, `policy`, `auth`, `audit`, `session`, `listener`) plus unit, property, and live TCP/TLS/LDAP loopback tests.
+- `pkg/web` (`acs.web`): Optional embedded Web UI, pure-Blood SQLite WAL store (`bsqlite`), signed session auth/CSRF/lockout, REST + SSE API (`pkg/http`), zero-build SPA assets, and full loopback HTTP/SQLite tests.
+- `cmd/blood-acs` (`blood_acs`): CLI daemon binary (`--config`, `--check`, `--web-bind`, `--web-readonly`, `--hash-password`, `--version`).
 - `examples/blood-acs.toml`: Complete ISP/enterprise example configuration.
 
 ## Development

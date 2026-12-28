@@ -218,7 +218,45 @@ pub struct Limits {
     pub max_buffer_len: u64 = DEFAULT_MAX_BUFFER_LEN,
 }
 
-/// Complete validated TACACS+ daemon configuration.
+/// Role assigned to a Web UI administrator account (`[[web.admin]]` in TOML).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum WebRole {
+    Admin,
+    Auditor,
+}
+
+pub fn WebRole.label(r: WebRole) -> str {
+    match r {
+        .Admin => "admin",
+        .Auditor => "auditor",
+    }
+}
+
+/// Local Web UI operator account (`[[web.admin]]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct WebAdmin {
+    pub username: str,
+    pub password: PasswordSpec = .Deny,
+    pub role: WebRole = .Admin,
+}
+
+/// Optional embedded Web UI & REST API configuration (`[web]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct WebConfig {
+    pub enabled: bool = false,
+    pub bind: std.sys.SocketAddr = std.sys.SocketAddr.localhost(8080u16),
+    pub tls: bool = false,
+    pub cert_pem_path: str = "",
+    pub key_pem_path: str = "",
+    pub db_path: str = "/var/lib/blood-acs/acs.db",
+    pub read_only: bool = false,
+    pub session_secret: str = "",
+    pub session_ttl_secs: u64 = 28_800,
+    pub admins: Vec<WebAdmin> = [],
+    pub ldap_admin_groups: Vec<str> = [],
+}
+
+/// Complete validated Access Control Server configuration.
 @derive(std.Eq, std.Show)
 pub struct Config {
     pub listeners: Vec<Listener> = [],
@@ -228,8 +266,41 @@ pub struct Config {
     pub ldap: Option<LdapConfig> = .None,
     pub accounting: AccountingConfig = AccountingConfig {},
     pub limits: Limits = Limits {},
+    pub web: Option<WebConfig> = .None,
     pub welcome_banner: str = "",
     pub reject_banner: str = "Authentication failed.",
+}
+
+/// Diagnostic result returned by [[probe_ldap_connection]] (used by the Web UI LDAP tester).
+@derive(std.Eq, std.Show)
+pub struct LdapProbeResult {
+    pub connected: bool = false,
+    pub tls_active: bool = false,
+    pub is_active_directory: bool = false,
+    pub supports_start_tls: bool = false,
+    pub supports_paged_results: bool = false,
+    pub supports_password_modify: bool = false,
+    pub default_naming_context: str = "",
+    pub service_bind_ok: bool = false,
+    pub lookup_user: str = "",
+    pub user_found: bool = false,
+    pub user_dn: str = "",
+    pub user_disabled: bool = false,
+    pub raw_groups: Vec<str> = [],
+    pub mapped_groups: Vec<str> = [],
+    pub detail: str = "",
+}
+
+/// Point-in-time live runtime statistics snapshot for the Web UI dashboard.
+@derive(std.Eq, std.Show, Copy)
+pub struct RuntimeStats {
+    pub started_unix: i64 = 0,
+    pub active_conns: u64 = 0,
+    pub reload_count: u64 = 0,
+    pub listeners_count: u64 = 0,
+    pub clients_count: u64 = 0,
+    pub users_count: u64 = 0,
+    pub groups_count: u64 = 0,
 }
 
 /// Resolved identity produced by authentication or authorization directory lookup.
