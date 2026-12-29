@@ -348,7 +348,11 @@ priv fn record_protocol_error(
     rt: Runtime,
 ) needs { std.sys.Clock, AuditSink } {
     let garbled: bool = err is .Protocol(.BadBody) || err is .Protocol(.Truncated)
-    let hint: str = if garbled && !conn.is_tls { " (possible shared secret mismatch)" } else { "" }
+    let hint: str = if garbled && conn.last_packet_obfuscated {
+        " (possible shared secret mismatch)"
+    } else {
+        ""
+    }
     AuditSink.record(rt.snapshot_config().accounting, AuditEvent {
         timestamp_unix: now_unix_secs(),
         kind: .System,

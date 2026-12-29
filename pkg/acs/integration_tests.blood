@@ -423,15 +423,16 @@ test "live RFC 8907 TCP server: shared secret mismatch is audited before the con
 
 test "live RFC 9887 TACACS+ over TLS 1.3: cleartext-flagged exchange succeeds, obfuscated packet rejected" {
     provide {
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        std.sys.Clock.Live,
-        std.sys.Random.Live,
+        std.sys.Host,
         std.tasks.PoolTasks,
         PeerLookup.Loopback,
         Directory.Disabled,
-        AuditSink.Null,
+        AuditSink.Live,
     } {
+        let syslog_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move syslog_fd)
+        let syslog_port: u16 = std.sys.Net.local_port(syslog_fd)?
+
         let (cert_pem, key_pem, roots1): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_test_tls_material()?
         let (_, _, roots2): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_test_tls_material()?
         let (tac_fd, tac_port): (std.os.Fd, u16) = bind_ephemeral()?
@@ -451,6 +452,11 @@ test "live RFC 9887 TACACS+ over TLS 1.3: cleartext-flagged exchange succeeds, o
                 services: [ServiceRule { service: "shell", set_attrs: [net.tacacs.AvPair { key: "priv-lvl", value: "15", mandatory: true }] }],
             }],
             users: [LocalUser { username: "tlsuser", password: .Clear { value: "tls-pw" }, groups: ["ops"] }],
+            accounting: AccountingConfig {
+                syslog_addr: .Some(std.sys.SocketAddr.localhost(syslog_port)),
+                syslog_transport: .Udp,
+                hostname: "tac01.test",
+            },
             limits: Limits { auth_fail_delay_ms: 0u32 },
         }
         let rt: Runtime = Runtime.new(cfg)
@@ -546,6 +552,28 @@ test "live RFC 9887 TACACS+ over TLS 1.3: cleartext-flagged exchange succeeds, o
             rt.request_stop()
             let _ = std.tasks.Task.join(move srv)
             client_res?
+
+            // Verify Connection 2's forbidden MD5-obfuscated packet over TLS 1.3 is audited
+            // as a system protocol error without the plain-TCP shared-secret mismatch hint.
+            let saw_tls_protocol_err: bool = false
+            for _ in 0..3u64 {
+                assert wait_fd_ns(syslog_fd.borrow(), false, 2_000_000_000u64)?
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+                let _ = std.sys.Net.recv_from(syslog_fd, mut rx, 2048u64)?
+                let smsg: net.syslog.Message = net.syslog.decode_rfc5424(
+                    std.text.from_utf8_slice(rx.view_of())?,
+                )?
+                if smsg.find_sd_param("tacacs@32473", "kind") == .Some("system") {
+                    assert smsg.find_sd_param("tacacs@32473", "client") == .Some("tls-nas")
+                    assert smsg.find_sd_param("tacacs@32473", "ip") == .Some("127.0.0.1")
+                    assert smsg.find_sd_param("tacacs@32473", "action") == .Some("protocol")
+                    assert smsg.find_sd_param("tacacs@32473", "status") == .Some("error")
+                    assert std.text.contains(smsg.msg, std.text.show(Error.Protocol(.BadHeader)))
+                    assert !std.text.contains(smsg.msg, "possible shared secret mismatch")
+                    saw_tls_protocol_err = true
+                }
+            }
+            assert saw_tls_protocol_err
         }
     }
 }

@@ -359,6 +359,37 @@ test "sans-io connection state: RFC 9887 TLS unencrypted rule and SINGLE_CONNECT
             secret,
         )?
         assert (try tls_conn.feed_and_process(obf_pkt.view_of(), cfg, 100i64, mut cache)) is .Err(.Protocol(.BadHeader))
+        assert !tls_conn.last_packet_obfuscated
+
+        // 1b. Plain TCP tracks whether the failing packet was MD5-obfuscated so unencrypted
+        // malformed frames do not get mislabeled as a shared-secret mismatch.
+        let bad_key_conn: ConnectionState = ConnectionState.new(
+            .V4(std.sys.Ipv4Addr.LOCALHOST),
+            cfg.clients[0],
+            cfg.listeners[0],
+            cfg.limits,
+        )
+        let bad_key_pkt: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: 0u8, session_id: 777u32 },
+            obf_body.view_of(),
+            "wrong-key",
+        )?
+        assert (try bad_key_conn.feed_and_process(bad_key_pkt.view_of(), cfg, 100i64, mut cache)) is .Err(.Protocol(.BadBody))
+        assert bad_key_conn.last_packet_obfuscated
+
+        let clear_conn: ConnectionState = ConnectionState.new(
+            .V4(std.sys.Ipv4Addr.LOCALHOST),
+            cfg.clients[0],
+            Listener { bind: std.sys.SocketAddr.localhost(49u16), allow_unencrypted: true },
+            cfg.limits,
+        )
+        let bad_clear_pkt: Vec<u8> = net.tacacs.encode_packet(
+            net.tacacs.Header { kind: .Authen, seq_no: 1u8, flags: net.tacacs.FLAG_UNENCRYPTED, session_id: 778u32 },
+            b"bad",
+            b"",
+        )?
+        assert (try clear_conn.feed_and_process(bad_clear_pkt.view_of(), cfg, 100i64, mut cache)) is .Err(.Protocol(.Truncated))
+        assert !clear_conn.last_packet_obfuscated
 
         // 2. Interleaved SINGLE_CONNECT multiplexing of two concurrent ASCII login sessions (sid 10 & sid 20).
         let conn: ConnectionState = ConnectionState.new(

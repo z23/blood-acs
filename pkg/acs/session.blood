@@ -54,6 +54,7 @@ pub struct ConnectionState {
     pub allow_single_connect: bool,
     pub allow_unencrypted: bool,
     pub max_sessions: u64,
+    priv last_packet_obfuscated: bool,
     priv framer: net.tacacs.TcpStream,
     priv sessions: Vec<AuthenSession>,
     priv single_connect_negotiated: bool,
@@ -79,6 +80,7 @@ pub fn ConnectionState.new(
         allow_single_connect: allow_sc,
         allow_unencrypted: listener.tls || listener.allow_unencrypted,
         max_sessions: limits.max_sessions_per_conn,
+        last_packet_obfuscated: false,
         framer: net.tacacs.TcpStream.with_max_buffer(limits.max_buffer_len),
         sessions: [],
         single_connect_negotiated: false,
@@ -625,6 +627,7 @@ priv fn handle_acct_request(
 }
 
 priv fn next_framed_packet(mut conn: ConnectionState) -> Option<(net.tacacs.Header, Vec<u8>)> fails { Error } {
+    conn.last_packet_obfuscated = false
     if conn.is_tls {
         // RFC 9887 §3.3: TACACS+ over TLS MUST set FLAG_UNENCRYPTED and MUST NOT use MD5 obfuscation.
         let pkt_opt: Option<(net.tacacs.Header, Vec<u8>)> = conn.framer.next_raw_packet() catch {
@@ -640,8 +643,14 @@ priv fn next_framed_packet(mut conn: ConnectionState) -> Option<(net.tacacs.Head
             .None => .None,
         }
     } else {
-        conn.framer.next_packet(conn.client.secret, conn.allow_unencrypted) catch {
+        match conn.framer.next_packet(conn.client.secret, conn.allow_unencrypted) catch {
             e => fail .Protocol(e)
+        } {
+            .Some((hdr, body)) => {
+                conn.last_packet_obfuscated = (hdr.flags & net.tacacs.FLAG_UNENCRYPTED) == 0u8
+                .Some((hdr, move body))
+            },
+            .None => .None,
         }
     }
 }
@@ -655,6 +664,7 @@ pub fn ConnectionState.feed_and_process(
     now_unix: i64,
     mut cache: GroupCache,
 ) -> ConnStep needs { Directory, AuditSink } fails { Error } {
+    conn.last_packet_obfuscated = false
     conn.framer.push(chunk) catch { e => fail .Protocol(e) }
     let step: ConnStep = ConnStep {}
 
