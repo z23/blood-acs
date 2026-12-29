@@ -350,6 +350,73 @@ test "live RFC 8907 TCP server: ASCII/PAP/CHAP/MS-CHAPv1/v2, Enable, AuthZ, Acct
     }
 }
 
+test "live RFC 8907 TCP server: shared secret mismatch is audited before the connection closes" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        PeerLookup.Loopback,
+        Directory.Disabled,
+        AuditSink.Live,
+    } {
+        let syslog_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move syslog_fd)
+        let syslog_port: u16 = std.sys.Net.local_port(syslog_fd)?
+
+        let (tac_fd, tac_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move tac_fd)
+
+        let cfg: Config = Config {
+            listeners: [Listener { name: "tcp", bind: std.sys.SocketAddr.localhost(tac_port) }],
+            clients: [NasClient { name: "lab-r1", cidrs: [parse_cidr("127.0.0.1/32")?], secret: "server-secret" }],
+            accounting: AccountingConfig {
+                syslog_addr: .Some(std.sys.SocketAddr.localhost(syslog_port)),
+                syslog_transport: .Udp,
+                hostname: "tac01.test",
+            },
+            limits: Limits { auth_fail_delay_ms: 0u32 },
+        }
+        let rt: Runtime = Runtime.new(cfg)
+        defer rt.close()
+
+        scope {
+            let srv = fork {
+                let _ = match try run_listener_loop(tac_fd, cfg.listeners[0], rt, [], []) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res = try {
+                let tc: net.tacacs.TcpClient = net.tacacs.TcpClient.open(net.tacacs.ClientOptions {
+                    server: std.sys.SocketAddr.localhost(tac_port),
+                    secret: "wrong-secret",
+                    timeout_ms: 4000u32,
+                })?
+                defer tc.close()
+                let res = try tc.authenticate_pap(net.tacacs.LoginRequest {
+                    user: "alice", password: "pw", port: "vty0", rem_addr: "192.0.2.5",
+                })
+                assert res is .Err(_)
+            }
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move srv)
+            client_res?
+
+            assert wait_fd_ns(syslog_fd.borrow(), false, 2_000_000_000u64)?
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+            let _ = std.sys.Net.recv_from(syslog_fd, mut rx, 2048u64)?
+            let smsg: net.syslog.Message = net.syslog.decode_rfc5424(
+                std.text.from_utf8_slice(rx.view_of())?,
+            )?
+            assert smsg.find_sd_param("tacacs@32473", "kind") == .Some("system")
+            assert smsg.find_sd_param("tacacs@32473", "client") == .Some("lab-r1")
+            assert smsg.find_sd_param("tacacs@32473", "action") == .Some("protocol")
+            assert smsg.find_sd_param("tacacs@32473", "status") == .Some("error")
+            assert std.text.contains(smsg.msg, "possible shared secret mismatch")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test 2: Live RFC 9887 TACACS+ over TLS 1.3
 // ---------------------------------------------------------------------------

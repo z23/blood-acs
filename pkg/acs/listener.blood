@@ -340,6 +340,26 @@ priv fn process_chunk_with_runtime(
     step
 }
 
+/// Records why a connection from a configured client is being closed on a protocol error.
+/// Without this, a wrong shared secret (which decodes to a garbage body) leaves no trace.
+priv fn record_protocol_error(
+    conn: ConnectionState,
+    err: Error,
+    rt: Runtime,
+) needs { std.sys.Clock, AuditSink } {
+    let garbled: bool = err is .Protocol(.BadBody) || err is .Protocol(.Truncated)
+    let hint: str = if garbled && !conn.is_tls { " (possible shared secret mismatch)" } else { "" }
+    AuditSink.record(rt.snapshot_config().accounting, AuditEvent {
+        timestamp_unix: now_unix_secs(),
+        kind: .System,
+        client_name: conn.client.name.clone(),
+        client_ip: conn.peer_ip_text.clone(),
+        action: "protocol",
+        status: "error",
+        detail: "connection closed: ${std.text.show(err)}${hint}",
+    })
+}
+
 priv fn pause_ms_nonblocking(ms: u32) needs { std.sys.Poll } {
     if ms == 0u32 { return }
     match try std.sys.Poll.open() {
@@ -404,7 +424,10 @@ pub fn serve_plain_connection(
                 last_activity = std.perf.now_ns()
                 let step: ConnStep = match try process_chunk_with_runtime(mut conn, buf.view_of(), rt) {
                     .Ok(s) => s,
-                    .Err(_) => break,
+                    .Err(e) => {
+                        record_protocol_error(conn, e, rt)
+                        break
+                    },
                 }
                 if step.auth_failed {
                     pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
@@ -473,7 +496,10 @@ pub fn serve_tls_connection(
                 last_activity = std.perf.now_ns()
                 let step: ConnStep = match try process_chunk_with_runtime(mut conn, plain.view_of(), rt) {
                     .Ok(s) => s,
-                    .Err(_) => break,
+                    .Err(e) => {
+                        record_protocol_error(conn, e, rt)
+                        break
+                    },
                 }
                 if step.auth_failed {
                     pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
