@@ -1,9 +1,10 @@
 // Clean-room Access Control Server daemon CLI (`blood-acs`):
 // RFC 8907 (TACACS+) & RFC 9887 (TACACS+ over TLS 1.3), ready for future RADIUS/RadSec support.
 //
-// `ffi: Ffi {}` compiles zero C files and declares zero custom symbols; it is
-// required solely so `main` can provide `std.os.Libc` for `getpeername(2)`
-// peer IP resolution until `std.sys.Net` exposes a cross-platform `peer_addr`.
+// `ffi: Ffi {}` compiles zero custom C files and declares zero custom symbols;
+// it enables `main` to provide `std.os.Libc` (for `getpeername(2)` peer IP
+// resolution until `std.sys.Net` exposes a cross-platform `peer_addr`) and
+// Blood's `tls.awslc` AWS-LC TLS 1.3 backend (`allow_ffi: true`).
 Package {
     name: "blood_acs"
     entry: "blood_acs.main"
@@ -23,12 +24,19 @@ Package {
         }
         Dep {
             name: "http"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/http"
-            }
+            source: .Blood
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "tls"
+            source: .Blood
+            caps: [.Fs]
+        }
+        Dep {
+            name: "tls.awslc"
+            source: .Blood
+            allow_ffi: true
+            caps: [.Fs, .Random]
         }
     ]
     ffi: Ffi {}

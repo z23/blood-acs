@@ -18,7 +18,7 @@ Package {
             name: "net.tacacs"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/tacacs"
             }
             caps: [.Net, .Random]
@@ -27,7 +27,7 @@ Package {
             name: "net.ldap"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/ldap"
             }
             caps: [.Clock, .Fs, .Net, .Random]
@@ -36,45 +36,29 @@ Package {
             name: "net.syslog"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/syslog"
             }
             caps: [.Net]
         }
         Dep {
             name: "toml"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/toml"
-            }
+            source: .Blood
             caps: []
         }
         Dep {
             name: "regex"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/regex"
-            }
+            source: .Blood
             caps: []
         }
         Dep {
             name: "tls"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/tls"
-            }
+            source: .Blood
             caps: [.Fs]
         }
         Dep {
             name: "tls.io"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/tls/io"
-            }
+            source: .Blood
             caps: [.Fs, .Net]
         }
     ]

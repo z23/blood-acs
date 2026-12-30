@@ -13,9 +13,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.24
+      - name: Install Blood 0.0.28
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.24
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch dependencies

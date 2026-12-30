@@ -47,7 +47,7 @@ priv fn run_web_and_tacacs_scoped(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, acs.PeerLookup, acs.Directory, http.SseHub
+    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory, http.SseHub
 } {
     provide { acs.web.WebAuditSink(store) } {
         let web_err: Option<acs.Error> = .None
@@ -119,7 +119,7 @@ priv fn run_with_web_ui(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, acs.PeerLookup, acs.Directory
+    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory
 } {
     let store: acs.web.Store = match try acs.web.Store.open(web_config.db_path) {
         .Ok(s) => s,
@@ -196,7 +196,7 @@ pub fn run_cli(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, acs.PeerLookup, acs.Directory, acs.AuditSink
+    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory, acs.AuditSink
 } {
     let config_path: Option<str> = .None
     let check_only: bool = false
@@ -336,7 +336,7 @@ pub fn run_cli(
             let l: acs.Listener = loaded_config.listeners[j]
             if l.tls {
                 match try acs.load_tls_server_from_pem(l.cert_pem_path, l.key_pem_path) {
-                    .Ok(ts) => ts.close(),
+                    .Ok(ts) => tls.Tls.close_server(move ts),
                     .Err(e) => {
                         std.sys.Stdio.eprintln("blood-acs: TLS cert/key check failed for listener '${l.name}': ${std.text.show(e)}")
                         return EXIT_ERR
@@ -347,7 +347,7 @@ pub fn run_cli(
         if loaded_config.web is .Some(wc) {
             if wc.enabled && wc.tls {
                 match try acs.load_tls_server_from_pem(wc.cert_pem_path, wc.key_pem_path) {
-                    .Ok(ts) => ts.close(),
+                    .Ok(ts) => tls.Tls.close_server(move ts),
                     .Err(e) => {
                         std.sys.Stdio.eprintln("blood-acs: Web UI TLS cert/key check failed: ${std.text.show(e)}")
                         return EXIT_ERR
@@ -384,6 +384,8 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         acs.PeerLookup.Live,
         acs.Directory.Live,
         acs.AuditSink.Live,

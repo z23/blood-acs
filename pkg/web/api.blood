@@ -1207,7 +1207,7 @@ priv fn handle_ldap_test(
     sess: Session,
     rt: acs.Runtime,
 ) -> http.Response needs {
-    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     if require_csrf(req, sess) is .Err(r) { return r }
     if !(sess.role is .Admin) {
@@ -1890,7 +1890,7 @@ pub layer WebExchange(
     meta: Meta,
 ): http.Exchange needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
-    std.sys.Dns, std.sys.TlsRoots, acs.Directory, http.SseHub
+    std.sys.Dns, std.sys.TlsRoots, tls.Tls, acs.Directory, http.SseHub
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", ROUTE_INDEX)?

@@ -253,7 +253,7 @@ priv fn build_ldap_targets(ldap: LdapConfig) -> Vec<net.ldap.ClientOptions> need
 
 priv fn ldap_connect_and_service_bind(
     ldap: LdapConfig,
-) -> net.ldap.Client needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> net.ldap.Client needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let targets: Vec<net.ldap.ClientOptions> = build_ldap_targets(ldap)?
     let client: net.ldap.Client = net.ldap.Client.connect_any(targets.view_of()) catch {
         e => fail .Ldap(e)
@@ -278,7 +278,7 @@ priv fn ldap_search_user_and_groups(
     mut client: net.ldap.Client,
     ldap: LdapConfig,
     username: str,
-) -> Option<AuthIdentity> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+) -> Option<AuthIdentity> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let filt_str: str = render_ldap_filter(ldap.user_filter, username, "")
     let filt: net.ldap.Filter = net.ldap.parse_filter(filt_str) catch { e => fail .Ldap(e) }
     let attrs: Vec<str> = [ldap.group_attr.clone(), "userAccountControl", "accountExpires", "shadowExpire"]
@@ -402,7 +402,7 @@ pub fn probe_ldap_connection(
     ldap: LdapConfig,
     test_username: str,
 ) -> LdapProbeResult needs {
-    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     let targets: Vec<net.ldap.ClientOptions> = match try build_ldap_targets(ldap) {
         .Ok(t) => t,
@@ -517,7 +517,7 @@ pub fn probe_ldap_connection(
 
 /// Live LDAPv3 / Active Directory implementation of [[Directory]] over `net.ldap`.
 pub layer Directory.Live: Directory needs {
-    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     fn authenticate(ldap: LdapConfig, username: str, password: str) -> AuthOutcome fails { Error } {
         if password.is_empty() {

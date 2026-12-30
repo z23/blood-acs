@@ -105,7 +105,7 @@ priv fn make_test_tls_material() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { s
 priv fn tls_client_connect(
     port: u16,
     move roots: tls.TrustStore,
-) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let fd: std.os.Fd = std.sys.Net.connect(
         std.sys.SocketAddr.localhost(port),
         .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }),
@@ -124,7 +124,10 @@ priv fn tls_client_connect(
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let seed: [u8; 32] = [0x33u8; 32]
     let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
-    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)) {
+    let init_hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now) catch {
+        e => fail .Tls { detail: std.text.show(e) }
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
         let step_res = try hs.advance()
         match move step_res {
             .Ok(.Open { stream }) => break move stream,
@@ -149,7 +152,7 @@ priv fn tls_client_connect(
 
 priv fn tls_client_recv_pkt(
     move stream: tls.io.Stream,
-) -> (tls.io.Stream, Result<(net.tacacs.Header, Vec<u8>), Error>) needs { std.sys.Net, std.sys.Poll } {
+) -> (tls.io.Stream, Result<(net.tacacs.Header, Vec<u8>), Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let cur: tls.io.Stream = move stream
     let framer: net.tacacs.TcpStream = net.tacacs.TcpStream.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
@@ -193,6 +196,7 @@ test "live RFC 8907 TCP server: ASCII/PAP/CHAP/MS-CHAPv1/v2, Enable, AuthZ, Acct
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Disabled,
         PeerLookup.Loopback,
         Directory.Disabled,
         AuditSink.Live,
@@ -354,6 +358,7 @@ test "live RFC 8907 TCP server: shared secret mismatch is audited before the con
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Disabled,
         PeerLookup.Loopback,
         Directory.Disabled,
         AuditSink.Live,
@@ -425,6 +430,7 @@ test "live RFC 9887 TACACS+ over TLS 1.3: cleartext-flagged exchange succeeds, o
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Unaudited,
         PeerLookup.Loopback,
         Directory.Disabled,
         AuditSink.Live,
@@ -696,6 +702,7 @@ test "live end-to-end TACACS+ backed by live loopback LDAPv3: auth, AD subcode, 
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Disabled,
         PeerLookup.Loopback,
         Directory.Live,
         AuditSink.Null,

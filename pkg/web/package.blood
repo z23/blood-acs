@@ -17,7 +17,7 @@ Package {
             name: "net.tacacs"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/tacacs"
             }
             caps: [.Net, .Random]
@@ -26,7 +26,7 @@ Package {
             name: "net.ldap"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/ldap"
             }
             caps: [.Clock, .Fs, .Net, .Random]
@@ -35,36 +35,24 @@ Package {
             name: "net.syslog"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.7.0"
+                tag: "v0.8.0"
                 path: "pkg/syslog"
             }
             caps: [.Net]
         }
         Dep {
             name: "bsqlite"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/bsqlite"
-            }
-            caps: [.Clock, .Fs, .Stdio]
+            source: .Blood
+            caps: [.Clock, .Fs, .Random, .Stdio]
         }
         Dep {
             name: "http"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/http"
-            }
+            source: .Blood
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep {
             name: "tls"
-            source: .Git {
-                url: "https://github.com/anomalyco/blood.git"
-                tag: "v0.0.24"
-                path: "pkg/tls"
-            }
+            source: .Blood
             caps: [.Fs]
         }
     ]
