@@ -477,7 +477,7 @@ priv fn run_live_web_scenario(
     meta: Meta,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, acs.Directory, http.SseHub, http.Client
+    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, acs.Directory, http.SseHub, http.Client
 } fails { acs.Error, http.ClientError } {
     let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
     defer handle.release()
@@ -525,6 +525,7 @@ test "live loopback HTTP Web UI end-to-end auth, RBAC, CSRF, simulator, CRUD, ho
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Disabled,
         acs.Directory.Disabled,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
@@ -556,7 +557,7 @@ priv fn run_readonly_checks(
     meta: Meta,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, acs.Directory, http.SseHub, http.Client
+    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, acs.Directory, http.SseHub, http.Client
 } fails { acs.Error, http.ClientError } {
     let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
     defer handle.release()
@@ -645,6 +646,7 @@ test "Web UI read_only mode blocks mutations even for Admin while allowing Simul
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
+        tls.Disabled,
         acs.Directory.Disabled,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),

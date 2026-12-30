@@ -1,6 +1,6 @@
 # blood-acs
 
-A clean-room, memory-safe **Access Control Server (AAA)** written in [Blood](https://github.com/anomalyco/blood), built on [`z23/blood-net@v0.7.0`](https://github.com/z23/blood-net) (`net.tacacs`, `net.ldap`, `net.syslog`).
+A clean-room, memory-safe **Access Control Server (AAA)** written in [Blood](https://github.com/anomalyco/blood), built on [`z23/blood-net@v0.8.0`](https://github.com/z23/blood-net) (`net.tacacs`, `net.ldap`, `net.syslog`).
 
 Ships full **RFC 8907 (TACACS+)** and **RFC 9887 (TACACS+ over TLS 1.3)** support with native LDAPv3 / Active Directory integration today, with shared identity, RBAC policy, CIDR client matching, password hashing, and audit layers structured to add **RADIUS / RadSec** (`net.radius`) alongside TACACS+.
 
@@ -10,7 +10,7 @@ Zero C source files. Zero `std.Unsafe`. Linear socket/TLS handles, bounded worke
 
 - **TACACS+ Protocol (RFC 8907 & RFC 9887)**
   - **RFC 8907 over TCP (port 49)**: MD5 pseudo-pad obfuscation with secret wiping, `SINGLE_CONNECT` persistent connection multiplexing, strict odd/even `seq_no` validation.
-  - **RFC 9887 over TLS 1.3 (port 300)**: native `pkg/tls` TLS 1.3 server loading PEM cert chains & keys, strictly enforcing `FLAG_UNENCRYPTED` over TLS (forbidding legacy MD5 obfuscation per RFC 9887 §3.3).
+  - **RFC 9887 over TLS 1.3 (port 300)**: backend-agnostic `tls.Tls` capability in `pkg/acs` & `pkg/web` (zero FFI), wired to Blood's `tls.awslc` AWS-LC TLS 1.3 backend in `cmd/blood-acs`, loading PEM cert chains & keys and strictly enforcing `FLAG_UNENCRYPTED` over TLS (forbidding legacy MD5 obfuscation per RFC 9887 §3.3).
   - **Authentication**: ASCII multi-round Login (prompts, banners, abort handling, attempt limits), PAP, CHAP (MD5), MS-CHAPv1, MS-CHAPv2, `Enable`, and RFC 8907 §5.4.2.7 `ChangePass` (`GetData` for old password, `GetPass` for new password; executes RFC 3062 or AD `unicodePwd` change).
   - **Authorization (RBAC)**: Policy groups with cycle-checked inheritance, service authorization (`shell`, `junos-exec`, `ppp`, etc.) with RFC 8907 §6.2 mandatory (`=`) / optional (`*`) AV-pair reconciliation (`PassAdd` / `PassRepl`), and per-command + argument matching compiled eagerly with Blood's linear-time `pkg/regex`.
   - **Access controls**: Longest-prefix IPv4/IPv6 CIDR NAS client matching (with `::ffff:a.b.c.d` unwrapping), per-user and per-group source CIDR ACLs, client-group ACLs, UTC day/time windows, account expiry/disabled enforcement, and brute-force failure delay.
@@ -31,7 +31,7 @@ Zero C source files. Zero `std.Unsafe`. Linear socket/TLS handles, bounded worke
 - **Daemon Lifecycle**
   - Bounded `std.sync.Channel` worker pool per listener, `SIGHUP` live configuration reload (atomically swaps validated config & flushes LDAP cache; retains previous valid config on error), and `SIGINT`/`SIGTERM` graceful draining.
 
-> **Security notice:** Blood's `std.crypto` (Argon2id, PBKDF2, SHA-256, MD5) and `pkg/tls` (TLS 1.3) are early pre-alpha and unaudited. Treat this daemon accordingly until upstream crypto and TLS audits complete.
+> **Security notice:** Blood's `std.crypto` (Argon2id, PBKDF2, SHA-256, MD5), `pkg/tls`, and `pkg/tls/awslc` bindings are early pre-alpha and unaudited. Treat this daemon accordingly until upstream crypto and TLS audits complete.
 
 ## Quick Start
 

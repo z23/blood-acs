@@ -150,8 +150,23 @@ pub fn Runtime.reload_config(rt: Runtime, new_config: Config) -> u64 {
     })
 }
 
-/// Loads a `tls.TlsServer` from PEM certificate chain and PKCS#8/SEC1 private key files.
-pub fn load_tls_server_from_pem(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { Error } {
+priv fn open_tls_server(move config: tls.ServerConfig) -> tls.Server needs { tls.Tls } fails { Error } {
+    tls.Tls.open_server(move config) catch {
+        tls.ServerConfigError.EmptyChain => fail .Tls { detail: "EmptyChain" },
+        tls.ServerConfigError.ChainTooLarge => fail .Tls { detail: "ChainTooLarge" },
+        tls.ServerConfigError.BadPem => fail .Tls { detail: "BadPem" },
+        tls.ServerConfigError.EncryptedKey => fail .Tls { detail: "EncryptedKey" },
+        tls.ServerConfigError.UnsupportedKey => fail .Tls { detail: "UnsupportedKey" },
+        tls.ServerConfigError.KeyMismatch => fail .Tls { detail: "KeyMismatch" },
+        tls.ServerConfigError.BadChain { fault, depth } => fail .Tls { detail: "BadChain(depth=${depth}, fault=${std.text.show(fault)})" },
+        tls.ServerConfigError.BadFallback => fail .Tls { detail: "BadFallback" },
+        tls.ServerConfigError.BadName => fail .Tls { detail: "BadName" },
+        e => fail .Tls { detail: std.text.show(e) },
+    }
+}
+
+/// Loads a `tls.Server` from PEM certificate chain and PKCS#8/SEC1 private key files.
+pub fn load_tls_server_from_pem(cert_path: str, key_path: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { Error } {
     let cert_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     std.sys.Fs.read_into(cert_path, mut cert_bytes) catch { e => fail .Io(e) }
     let key_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -162,21 +177,21 @@ pub fn load_tls_server_from_pem(cert_path: str, key_path: str) -> tls.TlsServer 
         [],
     ) catch { e => fail .Tls { detail: std.text.show(e) } }
     std.crypto.Wipe.wipe_in_place(mut key_bytes)
-    tls.TlsServer.from_config(tls.ServerConfig {
+    open_tls_server(tls.ServerConfig {
         identities: [move id],
         fallback: .Some(0u64),
-    }) catch { e => fail .Tls { detail: std.text.show(e) } }
+    })?
 }
 
-/// Builds a `tls.TlsServer` directly from in-memory PEM bytes (useful for tests and embedded bundles).
-pub fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.TlsServer fails { Error } {
+/// Builds a `tls.Server` directly from in-memory PEM bytes (useful for tests and embedded bundles).
+pub fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.Server needs { tls.Tls } fails { Error } {
     let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(cert_pem, key_pem, []) catch {
         e => fail .Tls { detail: std.text.show(e) }
     }
-    tls.TlsServer.from_config(tls.ServerConfig {
+    open_tls_server(tls.ServerConfig {
         identities: [move id],
         fallback: .Some(0u64),
-    }) catch { e => fail .Tls { detail: std.text.show(e) } }
+    })?
 }
 
 priv fn wait_fd_ns(
@@ -229,7 +244,7 @@ priv fn send_all_tls(
     move stream: tls.io.Stream,
     data: [u8],
     timeout_ms: u32,
-) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll } {
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
     let cur: tls.io.Stream = move stream
     let off: u64 = 0
@@ -271,10 +286,10 @@ priv fn send_all_tls(
 }
 
 priv fn handshake_tls_server(
-    server: tls.TlsServer,
+    server: tls.Server,
     move fd: std.os.Fd,
     timeout_ms: u32,
-) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
         std.sys.Net.close_quiet(move fd)
         return .None
@@ -294,7 +309,11 @@ priv fn handshake_tls_server(
     for i in 0..32u64 { seed[i] = rand_vec[i] }
     let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
 
-    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)) {
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(server, move fd, seed) {
+        .Ok(h) => move h,
+        .Err(_) => return .None,
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
         let step_res = try hs.advance()
         match move step_res {
             .Ok(.Open { stream }) => break .Some(move stream),
@@ -456,10 +475,10 @@ pub fn serve_plain_connection(
 /// idle timeout, protocol error, or server stop.
 pub fn serve_tls_connection(
     move fd: std.os.Fd,
-    tls_server: tls.TlsServer,
+    tls_server: tls.Server,
     listener: Listener,
     rt: Runtime,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, PeerLookup, Directory, AuditSink } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, PeerLookup, Directory, AuditSink } {
     let peer_opt: Option<std.sys.IpAddr> = PeerLookup.peer_ip(fd)
     let .Some(peer_ip) = peer_opt else {
         std.sys.Net.close_quiet(move fd)
@@ -537,6 +556,44 @@ pub fn serve_tls_connection(
     let _ = cur.shutdown_write().close()
 }
 
+priv fn accept_connections_into_channel(
+    listener_fd: std.os.Fd,
+    rt: Runtime,
+    ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if rt.should_stop() { break }
+        let ready: bool = match try wait_fd_ns(listener_fd.borrow(), false, 150_000_000u64) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if !ready { continue }
+        match try std.sys.Net.accept_nonblocking(listener_fd) {
+            .Ok(conn_fd) => {
+                let max_conns: u64 = rt.snapshot_config().limits.max_connections
+                let prev: u64 = rt.active_conns.fetch_add(1u64, .AcqRel)
+                if prev >= max_conns {
+                    let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
+                    std.sys.Net.close_quiet(move conn_fd)
+                    continue
+                }
+                match ch.try_send(move conn_fd) {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
+                        match move err {
+                            .Full { item } => std.sys.Net.close_quiet(move item),
+                            .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                    },
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
 /// Runs a single plaintext or TLS listener accept loop backed by a bounded `std.sync.Channel<Fd>`
 /// worker pool on an already-bound `listener_fd` until `rt.should_stop()` becomes `true`.
 pub fn run_listener_loop(
@@ -547,79 +604,70 @@ pub fn run_listener_loop(
     tls_key_pem: Vec<u8>,
 ) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.tasks.Tasks, PeerLookup, Directory, AuditSink
+    std.tasks.Tasks, tls.Tls, PeerLookup, Directory, AuditSink
 } fails { Error } {
     std.sys.Net.set_nonblocking(listener_fd, true) catch { e => fail .Io(e) }
     let max_c: u64 = rt.snapshot_config().limits.max_connections
     let worker_count: u64 = if max_c < 16u64 { if max_c == 0u64 { 1u64 } else { max_c } } else { 16u64 }
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(worker_count * 2u64)
+    defer std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move fd)
+    })
+
+    if listener.tls {
+        let probe_ts: tls.Server = build_tls_server_from_pem(tls_cert_pem.view_of(), tls_key_pem.view_of())?
+        tls.Tls.close_server(move probe_ts)
+    }
 
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(worker_count)
         for _ in 0..worker_count {
             workers.push(fork {
-                loop {
-                    match try ch.recv() {
-                        .Ok(conn_fd) => {
-                            defer { let _ = rt.active_conns.fetch_sub(1u64, .AcqRel) }
-                            if listener.tls {
-                                match try build_tls_server_from_pem(tls_cert_pem.view_of(), tls_key_pem.view_of()) {
-                                    .Ok(ts) => {
-                                        defer ts.close()
+                if listener.tls {
+                    match try build_tls_server_from_pem(tls_cert_pem.view_of(), tls_key_pem.view_of()) {
+                        .Ok(ts) => {
+                            defer tls.Tls.close_server(move ts)
+                            loop {
+                                match try ch.recv() {
+                                    .Ok(conn_fd) => {
+                                        defer { let _ = rt.active_conns.fetch_sub(1u64, .AcqRel) }
                                         serve_tls_connection(move conn_fd, ts, listener, rt)
                                     },
-                                    .Err(_) => std.sys.Net.close_quiet(move conn_fd),
+                                    .Err(_) => break,
                                 }
-                            } else {
-                                serve_plain_connection(move conn_fd, listener, rt)
                             }
                         },
-                        .Err(_) => break,
+                        .Err(_) => {
+                            loop {
+                                match try ch.recv() {
+                                    .Ok(conn_fd) => {
+                                        let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
+                                        std.sys.Net.close_quiet(move conn_fd)
+                                    },
+                                    .Err(_) => break,
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    loop {
+                        match try ch.recv() {
+                            .Ok(conn_fd) => {
+                                defer { let _ = rt.active_conns.fetch_sub(1u64, .AcqRel) }
+                                serve_plain_connection(move conn_fd, listener, rt)
+                            },
+                            .Err(_) => break,
+                        }
                     }
                 }
             })
         }
-
-        loop {
-            if rt.should_stop() { break }
-            let ready: bool = match try wait_fd_ns(listener_fd.borrow(), false, 150_000_000u64) {
-                .Ok(r) => r,
-                .Err(_) => break,
-            }
-            if !ready { continue }
-            match try std.sys.Net.accept_nonblocking(listener_fd) {
-                .Ok(conn_fd) => {
-                    let max_conns: u64 = rt.snapshot_config().limits.max_connections
-                    let prev: u64 = rt.active_conns.fetch_add(1u64, .AcqRel)
-                    if prev >= max_conns {
-                        let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
-                        std.sys.Net.close_quiet(move conn_fd)
-                        continue
-                    }
-                    match ch.try_send(move conn_fd) {
-                        .Ok(_) => (),
-                        .Err(err) => {
-                            let _ = rt.active_conns.fetch_sub(1u64, .AcqRel)
-                            match move err {
-                                .Full { item } => std.sys.Net.close_quiet(move item),
-                                .Closed { item } => std.sys.Net.close_quiet(move item),
-                            }
-                        },
-                    }
-                },
-                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
-                .Err(_) => (),
-            }
-        }
-
+        accept_connections_into_channel(listener_fd, rt, ch)
         ch.close()
         for w in move workers {
             let _ = std.tasks.Task.join(move w)
         }
     }
-    std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| -> () {
-        std.sys.Net.close_quiet(move fd)
-    })
 }
 
 /// Runs all configured TACACS+ listeners and signal watcher using a caller-owned [[Runtime]]
@@ -630,7 +678,7 @@ pub fn run_daemon_with_runtime(
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-    PeerLookup, Directory, AuditSink
+    tls.Tls, PeerLookup, Directory, AuditSink
 } fails { Error } {
     let config: Config = rt.snapshot_config()
     validate_config(config)?
@@ -646,8 +694,8 @@ pub fn run_daemon_with_runtime(
             std.sys.Fs.read_into(l.cert_pem_path, mut cb) catch { e => fail .Io(e) }
             let kb: std.bytes.Bytes = std.bytes.Bytes.new()
             std.sys.Fs.read_into(l.key_pem_path, mut kb) catch { e => fail .Io(e) }
-            let ts: tls.TlsServer = build_tls_server_from_pem(cb.view_of(), kb.view_of())?
-            ts.close()
+            let ts: tls.Server = build_tls_server_from_pem(cb.view_of(), kb.view_of())?
+            tls.Tls.close_server(move ts)
             cert_pems.push(cb.into_vec())
             key_pems.push(kb.into_vec())
         } else {
@@ -768,7 +816,7 @@ pub fn run_daemon(
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-    PeerLookup, Directory, AuditSink
+    tls.Tls, PeerLookup, Directory, AuditSink
 } fails { Error } {
     let rt: Runtime = Runtime.new(config)
     defer rt.close()
