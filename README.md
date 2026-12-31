@@ -1,6 +1,6 @@
 # blood-acs
 
-A clean-room, memory-safe **Access Control Server (AAA)** written in [Blood](https://github.com/anomalyco/blood), built on [`z23/blood-net@v0.8.0`](https://github.com/z23/blood-net) (`net.tacacs`, `net.ldap`, `net.syslog`).
+A clean-room, memory-safe **Access Control Server (AAA)** written in [Blood](https://github.com/anomalyco/blood), built on [`z23/blood-net@v0.9.1`](https://github.com/z23/blood-net) (`net.tacacs`, `net.ldap`, `net.syslog`).
 
 Ships full **RFC 8907 (TACACS+)** and **RFC 9887 (TACACS+ over TLS 1.3)** support with native LDAPv3 / Active Directory integration today, with shared identity, RBAC policy, CIDR client matching, password hashing, and audit layers structured to add **RADIUS / RadSec** (`net.radius`) alongside TACACS+.
 

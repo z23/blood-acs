@@ -642,6 +642,7 @@ priv fn serve_ldap_oracle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
                             net.ldap.OpResult { code: .InvalidCredentials, diagnostic: "bad password" }
                         }
                     },
+                    .SimpleBytes { .. } => net.ldap.OpResult { code: .InvalidCredentials, diagnostic: "bad password" },
                     .Sasl { .. } => net.ldap.OpResult { code: .AuthMethodNotSupported },
                 }
                 if !ldap_oracle_send(fd, net.ldap.Message { id, op: .BindResponse(net.ldap.BindResponse { result: res }) }) { break }

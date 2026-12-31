@@ -17,7 +17,7 @@ pub struct Meta {
 /// 2. `Store.record_audit` (SQLite 3 WAL persistence + NAS hit counters)
 /// 3. `http.SseHub.publish("audit", ...)` (live browser SSE stream, called outside any mutex)
 pub layer WebAuditSink(store: Store): acs.AuditSink needs {
-    std.sys.Fs, std.sys.Net, std.sys.Stdio, http.SseHub
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.SseHub
 } {
     fn record(acct: acs.AccountingConfig, event: acs.AuditEvent) {
         provide { acs.AuditSink.Live } {
