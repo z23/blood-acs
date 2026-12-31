@@ -13,11 +13,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.28
-        run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
       - name: Fetch dependencies
         run: blood pkg fetch
       - name: Check

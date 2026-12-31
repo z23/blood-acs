@@ -117,7 +117,7 @@ secret = ""
         defer std.sync.Shared.release(move shared_roots)
 
         let sn: tls.ServerName = tls.ServerName.parse("127.0.0.1")?
-        let c_conn: tls.Conn = tls.Tls.open_client(sn, shared_roots, [], [], [0x31u8; 32], now)?
+        let c_conn: tls.Conn = tls.Tls.open_client(sn, shared_roots, [], [], [], [0x31u8; 32], now)?
         defer tls.Tls.close(move c_conn)
         let s_conn: tls.Conn = tls.Tls.accept(srv, [0x32u8; 32])?
         defer tls.Tls.close(move s_conn)

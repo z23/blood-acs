@@ -18,16 +18,16 @@ Package {
             name: "net.tacacs"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.8.0"
+                tag: "v0.9.1"
                 path: "pkg/tacacs"
             }
-            caps: [.Net, .Random]
+            caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep {
             name: "net.ldap"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.8.0"
+                tag: "v0.9.1"
                 path: "pkg/ldap"
             }
             caps: [.Clock, .Fs, .Net, .Random]
@@ -36,10 +36,10 @@ Package {
             name: "net.syslog"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.8.0"
+                tag: "v0.9.1"
                 path: "pkg/syslog"
             }
-            caps: [.Net]
+            caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep {
             name: "toml"

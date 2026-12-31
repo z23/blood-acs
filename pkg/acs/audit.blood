@@ -174,7 +174,7 @@ priv fn append_jsonl_file(path: str, line: str) needs { std.sys.Fs } fails { std
     std.sys.Fs.write_all(fd, payload)?
 }
 
-priv fn send_syslog_event(acct: AccountingConfig, dst: std.sys.SocketAddr, event: AuditEvent) needs { std.sys.Net } fails { net.syslog.Error } {
+priv fn send_syslog_event(acct: AccountingConfig, dst: std.sys.SocketAddr, event: AuditEvent) needs { std.sys.Net, std.sys.Poll } fails { net.syslog.Error } {
     let msg: net.syslog.Message = build_syslog_message(acct, event)
     match acct.syslog_transport {
         .Udp => {
@@ -196,7 +196,7 @@ priv fn send_syslog_event(acct: AccountingConfig, dst: std.sys.SocketAddr, event
 }
 
 /// Live [[AuditSink]] writing JSONL lines to disk and/or RFC 5424 Syslog datagrams/TCP frames.
-pub layer AuditSink.Live: AuditSink needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub layer AuditSink.Live: AuditSink needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     fn record(acct: AccountingConfig, event: AuditEvent) {
         if !should_log_event(acct, event.kind) { return }
         if acct.jsonl_path is .Some(path) {
