@@ -3,7 +3,7 @@
 namespace acs
 
 /// Current server version string reported by `--version` and logs.
-pub const SERVER_VERSION: str = "0.1.0"
+pub const SERVER_VERSION: str = "0.1.1"
 
 /// Default limits applied when `[limits]` fields are omitted from TOML config.
 pub const DEFAULT_MAX_CONNECTIONS: u64 = 256

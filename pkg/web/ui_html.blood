@@ -50,7 +50,7 @@ pub const UI_INDEX_HTML: str = "<!DOCTYPE html>
       </div>
       <div>
         <div class=\"brand-title\">blood-acs</div>
-        <div class=\"brand-sub\" id=\"nav-version\">v0.1.0</div>
+        <div class=\"brand-sub\" id=\"nav-version\">v0.1.1</div>
       </div>
     </div>
 
