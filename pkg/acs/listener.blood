@@ -1,7 +1,9 @@
-/// Multi-listener TCP (RFC 8907) and TLS 1.3 (RFC 9887) TACACS+ server runtime with
-/// `SIGHUP` live config reload and `SIGINT`/`SIGTERM` graceful shutdown (`namespace acs`).
+/// Multi-listener TACACS+ (TCP RFC 8907 & TLS 1.3 RFC 9887) and RADIUS / RadSec
+/// (UDP 1812/1813 & TLS 1.3 2083 RFC 6614) server runtime with VRF socket binding
+/// (`net.sockopt`), lock-free Prometheus telemetry counters, `SIGHUP` live config reload,
+/// and `SIGINT`/`SIGTERM` graceful shutdown (`namespace acs`).
 ///
-/// Zero C FFI files, zero `std.Unsafe`.
+/// Zero custom C FFI files, zero `std.Unsafe`.
 namespace acs
 
 /// Mockable service for obtaining the peer IP address of an accepted TCP socket.
@@ -46,20 +48,125 @@ pub layer PeerLookup.Loopback: PeerLookup {
     }
 }
 
-/// Mutable runtime state protected by `std.sync.Mutex` for lock-safe `SIGHUP` config reloads
-/// and shared LDAP TTL group caching across concurrent client connections.
+/// Lock-free atomic telemetry counters for TACACS+, RADIUS/RadSec, and LDAP group cache.
+pub struct RuntimeMetrics {
+    pub tacacs_connections_total: std.sync.Atomic<u64>,
+    pub tacacs_authen_requests_total: std.sync.Atomic<u64>,
+    pub tacacs_authen_pass_total: std.sync.Atomic<u64>,
+    pub tacacs_authen_fail_total: std.sync.Atomic<u64>,
+    pub tacacs_authen_error_total: std.sync.Atomic<u64>,
+    pub tacacs_author_requests_total: std.sync.Atomic<u64>,
+    pub tacacs_author_pass_total: std.sync.Atomic<u64>,
+    pub tacacs_author_fail_total: std.sync.Atomic<u64>,
+    pub tacacs_author_error_total: std.sync.Atomic<u64>,
+    pub tacacs_acct_requests_total: std.sync.Atomic<u64>,
+    pub tacacs_acct_pass_total: std.sync.Atomic<u64>,
+    pub tacacs_acct_error_total: std.sync.Atomic<u64>,
+    pub radius_access_requests_total: std.sync.Atomic<u64>,
+    pub radius_access_accepts_total: std.sync.Atomic<u64>,
+    pub radius_access_rejects_total: std.sync.Atomic<u64>,
+    pub radius_access_challenges_total: std.sync.Atomic<u64>,
+    pub radius_accounting_requests_total: std.sync.Atomic<u64>,
+    pub radius_status_server_requests_total: std.sync.Atomic<u64>,
+    pub radius_radsec_connections_total: std.sync.Atomic<u64>,
+    pub radius_invalid_authenticators_total: std.sync.Atomic<u64>,
+    pub ldap_group_cache_hits_total: std.sync.Atomic<u64>,
+    pub ldap_group_cache_misses_total: std.sync.Atomic<u64>,
+}
+
+pub fn RuntimeMetrics.new() -> RuntimeMetrics {
+    RuntimeMetrics {
+        tacacs_connections_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_authen_requests_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_authen_pass_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_authen_fail_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_authen_error_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_author_requests_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_author_pass_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_author_fail_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_author_error_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_acct_requests_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_acct_pass_total: std.sync.Atomic.new<u64>(0u64),
+        tacacs_acct_error_total: std.sync.Atomic.new<u64>(0u64),
+        radius_access_requests_total: std.sync.Atomic.new<u64>(0u64),
+        radius_access_accepts_total: std.sync.Atomic.new<u64>(0u64),
+        radius_access_rejects_total: std.sync.Atomic.new<u64>(0u64),
+        radius_access_challenges_total: std.sync.Atomic.new<u64>(0u64),
+        radius_accounting_requests_total: std.sync.Atomic.new<u64>(0u64),
+        radius_status_server_requests_total: std.sync.Atomic.new<u64>(0u64),
+        radius_radsec_connections_total: std.sync.Atomic.new<u64>(0u64),
+        radius_invalid_authenticators_total: std.sync.Atomic.new<u64>(0u64),
+        ldap_group_cache_hits_total: std.sync.Atomic.new<u64>(0u64),
+        ldap_group_cache_misses_total: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn RuntimeMetrics.close(move m: RuntimeMetrics) {
+    let RuntimeMetrics {
+        tacacs_connections_total,
+        tacacs_authen_requests_total,
+        tacacs_authen_pass_total,
+        tacacs_authen_fail_total,
+        tacacs_authen_error_total,
+        tacacs_author_requests_total,
+        tacacs_author_pass_total,
+        tacacs_author_fail_total,
+        tacacs_author_error_total,
+        tacacs_acct_requests_total,
+        tacacs_acct_pass_total,
+        tacacs_acct_error_total,
+        radius_access_requests_total,
+        radius_access_accepts_total,
+        radius_access_rejects_total,
+        radius_access_challenges_total,
+        radius_accounting_requests_total,
+        radius_status_server_requests_total,
+        radius_radsec_connections_total,
+        radius_invalid_authenticators_total,
+        ldap_group_cache_hits_total,
+        ldap_group_cache_misses_total,
+    } = move m
+    let _ = std.sync.Atomic.into_inner(move tacacs_connections_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_authen_requests_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_authen_pass_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_authen_fail_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_authen_error_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_author_requests_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_author_pass_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_author_fail_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_author_error_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_acct_requests_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_acct_pass_total)
+    let _ = std.sync.Atomic.into_inner(move tacacs_acct_error_total)
+    let _ = std.sync.Atomic.into_inner(move radius_access_requests_total)
+    let _ = std.sync.Atomic.into_inner(move radius_access_accepts_total)
+    let _ = std.sync.Atomic.into_inner(move radius_access_rejects_total)
+    let _ = std.sync.Atomic.into_inner(move radius_access_challenges_total)
+    let _ = std.sync.Atomic.into_inner(move radius_accounting_requests_total)
+    let _ = std.sync.Atomic.into_inner(move radius_status_server_requests_total)
+    let _ = std.sync.Atomic.into_inner(move radius_radsec_connections_total)
+    let _ = std.sync.Atomic.into_inner(move radius_invalid_authenticators_total)
+    let _ = std.sync.Atomic.into_inner(move ldap_group_cache_hits_total)
+    let _ = std.sync.Atomic.into_inner(move ldap_group_cache_misses_total)
+}
+
+/// Mutable runtime state protected by `std.sync.Mutex` for lock-safe `SIGHUP` config reloads,
+/// shared LDAP TTL group caching, and multi-round RADIUS EAP-MD5 `State` tracking.
 pub struct RuntimeState {
     pub config: Config,
     pub cache: GroupCache,
+    pub eap_states: EapStateStore,
     pub reload_count: u64,
     pub started_unix: i64,
 }
 
-/// Shared handle held by accept loops, per-connection worker tasks, and optional Web UI.
+/// Shared handle held by accept loops, per-connection worker tasks, RADIUS listeners, and Web UI.
 pub struct Runtime {
     pub state: std.sync.Mutex<RuntimeState>,
     pub stop: std.sync.Atomic<bool>,
     pub active_conns: std.sync.Atomic<u64>,
+    pub radsec_active_conns: std.sync.Atomic<u64>,
+    pub metrics: RuntimeMetrics,
 }
 
 pub fn Runtime.new(config: Config) -> Runtime {
@@ -67,11 +174,14 @@ pub fn Runtime.new(config: Config) -> Runtime {
         state: std.sync.Mutex.new(RuntimeState {
             config: config.clone(),
             cache: GroupCache.new(),
+            eap_states: EapStateStore.new(),
             reload_count: 0u64,
             started_unix: 0i64,
         }),
         stop: std.sync.Atomic.new<bool>(false),
         active_conns: std.sync.Atomic.new<u64>(0u64),
+        radsec_active_conns: std.sync.Atomic.new<u64>(0u64),
+        metrics: RuntimeMetrics.new(),
     }
 }
 
@@ -84,18 +194,142 @@ pub fn Runtime.set_started_unix(rt: Runtime, ts: i64) {
 
 /// Returns a consistent point-in-time [[RuntimeStats]] snapshot for dashboard/health endpoints.
 pub fn Runtime.stats_snapshot(rt: Runtime) -> RuntimeStats {
-    let active: u64 = rt.active_conns.load(.Acquire)
+    let active: u64 = rt.active_conns.load(.Acquire) + rt.radsec_active_conns.load(.Acquire)
     std.sync.Mutex.with<RuntimeState, RuntimeStats>(rt.state, |mut st: RuntimeState| -> RuntimeStats {
+        let rad_listeners: u64 = if st.config.radius.enabled {
+            (if !st.config.radius.auth_bind.is_empty() { 1u64 } else { 0u64 })
+                + (if !st.config.radius.acct_bind.is_empty() { 1u64 } else { 0u64 })
+                + (if !st.config.radius.radsec_bind.is_empty() { 1u64 } else { 0u64 })
+        } else {
+            0u64
+        }
         RuntimeStats {
             started_unix: st.started_unix,
             active_conns: active,
             reload_count: st.reload_count,
-            listeners_count: st.config.listeners.len(),
+            listeners_count: st.config.listeners.len() + rad_listeners,
             clients_count: st.config.clients.len(),
             users_count: st.config.users.len(),
             groups_count: st.config.groups.len(),
         }
     })
+}
+
+/// Returns a consistent point-in-time [[MetricsSnapshot]] across TACACS+, RADIUS/RadSec, and LDAP cache.
+pub fn Runtime.metrics_snapshot(rt: Runtime) -> MetricsSnapshot {
+    let tac_active: u64 = rt.active_conns.load(.Acquire)
+    let rs_active: u64 = rt.radsec_active_conns.load(.Acquire)
+    let (started, reloads, cache_len, n_clients, n_users, n_groups): (i64, u64, u64, u64, u64, u64) =
+        std.sync.Mutex.with<RuntimeState, (i64, u64, u64, u64, u64, u64)>(
+            rt.state,
+            |mut st: RuntimeState| -> (i64, u64, u64, u64, u64, u64) {
+                (
+                    st.started_unix,
+                    st.reload_count,
+                    st.cache.len(),
+                    st.config.clients.len(),
+                    st.config.users.len(),
+                    st.config.groups.len(),
+                )
+            },
+        )
+    MetricsSnapshot {
+        started_unix: started,
+        reload_count: reloads,
+        tacacs_active_connections: tac_active,
+        tacacs_connections_total: rt.metrics.tacacs_connections_total.load(.Relaxed),
+        tacacs_authen_requests_total: rt.metrics.tacacs_authen_requests_total.load(.Relaxed),
+        tacacs_authen_pass_total: rt.metrics.tacacs_authen_pass_total.load(.Relaxed),
+        tacacs_authen_fail_total: rt.metrics.tacacs_authen_fail_total.load(.Relaxed),
+        tacacs_authen_error_total: rt.metrics.tacacs_authen_error_total.load(.Relaxed),
+        tacacs_author_requests_total: rt.metrics.tacacs_author_requests_total.load(.Relaxed),
+        tacacs_author_pass_total: rt.metrics.tacacs_author_pass_total.load(.Relaxed),
+        tacacs_author_fail_total: rt.metrics.tacacs_author_fail_total.load(.Relaxed),
+        tacacs_author_error_total: rt.metrics.tacacs_author_error_total.load(.Relaxed),
+        tacacs_acct_requests_total: rt.metrics.tacacs_acct_requests_total.load(.Relaxed),
+        tacacs_acct_pass_total: rt.metrics.tacacs_acct_pass_total.load(.Relaxed),
+        tacacs_acct_error_total: rt.metrics.tacacs_acct_error_total.load(.Relaxed),
+        radius_access_requests_total: rt.metrics.radius_access_requests_total.load(.Relaxed),
+        radius_access_accepts_total: rt.metrics.radius_access_accepts_total.load(.Relaxed),
+        radius_access_rejects_total: rt.metrics.radius_access_rejects_total.load(.Relaxed),
+        radius_access_challenges_total: rt.metrics.radius_access_challenges_total.load(.Relaxed),
+        radius_accounting_requests_total: rt.metrics.radius_accounting_requests_total.load(.Relaxed),
+        radius_status_server_requests_total: rt.metrics.radius_status_server_requests_total.load(.Relaxed),
+        radius_radsec_active_connections: rs_active,
+        radius_radsec_connections_total: rt.metrics.radius_radsec_connections_total.load(.Relaxed),
+        radius_invalid_authenticators_total: rt.metrics.radius_invalid_authenticators_total.load(.Relaxed),
+        ldap_group_cache_hits_total: rt.metrics.ldap_group_cache_hits_total.load(.Relaxed),
+        ldap_group_cache_misses_total: rt.metrics.ldap_group_cache_misses_total.load(.Relaxed),
+        ldap_group_cache_entries: cache_len,
+        clients_count: n_clients,
+        users_count: n_users,
+        groups_count: n_groups,
+    }
+}
+
+priv fn push_prom_metric(mut out: str, name: str, kind: str, help: str, val: u64) {
+    out.push("# HELP ")
+    out.push(name)
+    out.push(" ")
+    out.push(help)
+    out.push("\n# TYPE ")
+    out.push(name)
+    out.push(" ")
+    out.push(kind)
+    out.push("\n")
+    out.push(name)
+    out.push(" ")
+    std.text.push_u64(mut out, val)
+    out.push("\n")
+}
+
+/// Renders `snap` in Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
+pub fn render_prometheus_metrics(snap: MetricsSnapshot, now_unix: i64) -> str {
+    let uptime: u64 = if snap.started_unix > 0i64 && now_unix >= snap.started_unix {
+        (now_unix - snap.started_unix).to_u64()
+    } else {
+        0u64
+    }
+    let out: str = std.text.with_capacity(3072u64)
+    out.push("# HELP blood_acs_info Build and version metadata for blood-acs.\n")
+    out.push("# TYPE blood_acs_info gauge\n")
+    out.push("blood_acs_info{version=\"${SERVER_VERSION}\"} 1\n")
+
+    push_prom_metric(mut out, "blood_acs_uptime_seconds", "gauge", "Daemon uptime in seconds.", uptime)
+    push_prom_metric(mut out, "blood_acs_config_reloads_total", "counter", "Total live configuration reloads.", snap.reload_count)
+
+    push_prom_metric(mut out, "blood_acs_tacacs_active_connections", "gauge", "Currently active TACACS+ TCP/TLS connections.", snap.tacacs_active_connections)
+    push_prom_metric(mut out, "blood_acs_tacacs_connections_total", "counter", "Total accepted TACACS+ TCP/TLS connections.", snap.tacacs_connections_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_authen_requests_total", "counter", "Total TACACS+ authentication sessions started.", snap.tacacs_authen_requests_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_authen_pass_total", "counter", "Total TACACS+ authentications succeeded.", snap.tacacs_authen_pass_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_authen_fail_total", "counter", "Total TACACS+ authentications rejected.", snap.tacacs_authen_fail_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_authen_error_total", "counter", "Total TACACS+ authentication errors.", snap.tacacs_authen_error_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_author_requests_total", "counter", "Total TACACS+ authorization requests processed.", snap.tacacs_author_requests_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_author_pass_total", "counter", "Total TACACS+ authorizations permitted.", snap.tacacs_author_pass_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_author_fail_total", "counter", "Total TACACS+ authorizations denied.", snap.tacacs_author_fail_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_author_error_total", "counter", "Total TACACS+ authorization errors.", snap.tacacs_author_error_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_acct_requests_total", "counter", "Total TACACS+ accounting requests processed.", snap.tacacs_acct_requests_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_acct_pass_total", "counter", "Total TACACS+ accounting records accepted.", snap.tacacs_acct_pass_total)
+    push_prom_metric(mut out, "blood_acs_tacacs_acct_error_total", "counter", "Total TACACS+ accounting errors.", snap.tacacs_acct_error_total)
+
+    push_prom_metric(mut out, "blood_acs_radius_access_requests_total", "counter", "Total RADIUS/RadSec Access-Request packets processed.", snap.radius_access_requests_total)
+    push_prom_metric(mut out, "blood_acs_radius_access_accepts_total", "counter", "Total RADIUS/RadSec Access-Accept responses sent.", snap.radius_access_accepts_total)
+    push_prom_metric(mut out, "blood_acs_radius_access_rejects_total", "counter", "Total RADIUS/RadSec Access-Reject responses sent.", snap.radius_access_rejects_total)
+    push_prom_metric(mut out, "blood_acs_radius_access_challenges_total", "counter", "Total RADIUS/RadSec Access-Challenge responses sent.", snap.radius_access_challenges_total)
+    push_prom_metric(mut out, "blood_acs_radius_accounting_requests_total", "counter", "Total RADIUS/RadSec Accounting-Request packets processed.", snap.radius_accounting_requests_total)
+    push_prom_metric(mut out, "blood_acs_radius_status_server_requests_total", "counter", "Total RADIUS/RadSec Status-Server probes answered.", snap.radius_status_server_requests_total)
+    push_prom_metric(mut out, "blood_acs_radius_radsec_active_connections", "gauge", "Currently active RadSec TLS 1.3 connections.", snap.radius_radsec_active_connections)
+    push_prom_metric(mut out, "blood_acs_radius_radsec_connections_total", "counter", "Total established RadSec TLS 1.3 connections.", snap.radius_radsec_connections_total)
+    push_prom_metric(mut out, "blood_acs_radius_invalid_authenticators_total", "counter", "Total RADIUS/RadSec packets dropped due to invalid or missing authenticators.", snap.radius_invalid_authenticators_total)
+
+    push_prom_metric(mut out, "blood_acs_ldap_group_cache_hits_total", "counter", "Total LDAP group TTL cache hits.", snap.ldap_group_cache_hits_total)
+    push_prom_metric(mut out, "blood_acs_ldap_group_cache_misses_total", "counter", "Total LDAP group TTL cache misses.", snap.ldap_group_cache_misses_total)
+    push_prom_metric(mut out, "blood_acs_ldap_group_cache_entries", "gauge", "Current entries in the LDAP group TTL cache.", snap.ldap_group_cache_entries)
+
+    push_prom_metric(mut out, "blood_acs_configured_clients", "gauge", "Number of configured NAS client CIDR groups.", snap.clients_count)
+    push_prom_metric(mut out, "blood_acs_configured_users", "gauge", "Number of configured local users.", snap.users_count)
+    push_prom_metric(mut out, "blood_acs_configured_groups", "gauge", "Number of configured RBAC policy groups.", snap.groups_count)
+    out
 }
 
 /// Resolves an identity using `rt`'s shared [[GroupCache]] (used by the Web UI Policy Simulator).
@@ -111,18 +345,28 @@ pub fn Runtime.resolve_identity_cached(
         },
     )
     let id_opt: Option<AuthIdentity> = resolve_identity(cfg, username, now_unix, mut cache_snap)
+    let (hits, misses): (u64, u64) = cache_snap.take_stats_delta()
     std.sync.Mutex.with<RuntimeState, ()>(rt.state, |mut st: RuntimeState| -> () {
         st.cache = cache_snap.clone()
     })
+    if hits > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_hits_total.fetch_add(hits, .Relaxed)
+    }
+    if misses > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_misses_total.fetch_add(misses, .Relaxed)
+    }
     id_opt
 }
 
 /// Consumes and releases `rt` cleanly once all worker tasks have joined.
 pub fn Runtime.close(move rt: Runtime) {
-    let Runtime { state, stop, active_conns } = move rt
-    let _ = std.sync.Mutex.into_inner(move state)
+    let Runtime { state, stop, active_conns, radsec_active_conns, metrics } = move rt
+    let inner_state: RuntimeState = std.sync.Mutex.into_inner(move state)
+    inner_state.eap_states.clear()
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move active_conns)
+    let _ = std.sync.Atomic.into_inner(move radsec_active_conns)
+    metrics.close()
 }
 
 pub fn Runtime.request_stop(rt: Runtime) {
@@ -148,6 +392,94 @@ pub fn Runtime.reload_config(rt: Runtime, new_config: Config) -> u64 {
         st.reload_count += 1u64
         st.reload_count
     })
+}
+
+priv fn format_sockopt_error(op: str, label: str, err: net.sockopt.Error) -> Error {
+    let detail: str = match err {
+        .PermissionDenied =>
+            "${label}: ${op} failed with EPERM (requires CAP_NET_RAW on Linux, e.g. AmbientCapabilities=CAP_NET_RAW or --cap-add=NET_RAW)",
+        .Unsupported =>
+            "${label}: ${op} is unsupported on this OS/kernel",
+        _ =>
+            "${label}: ${op} failed (${std.text.show(err)})",
+    }
+    .Sockopt { detail }
+}
+
+priv fn families_for_addr(addr: std.sys.SocketAddr) -> (std.sys.IpFamily, net.sockopt.Family) {
+    match addr.ip() {
+        .V4(_) => (.V4, .V4),
+        .V6(_) => (.V6, .V6),
+    }
+}
+
+/// Creates, configures (`SO_REUSEADDR` and optional VRF `SO_BINDTODEVICE`/`IP_BOUND_IF` via
+/// `net.sockopt`), binds, and listens on a TCP socket at `addr`.
+pub fn bind_tcp_listener(
+    addr: std.sys.SocketAddr,
+    bind_interface: Option<str>,
+    label: str,
+) -> std.os.Fd needs { std.sys.Net, std.os.Libc, net.sockopt.Sys } fails { Error } {
+    let (ip_fam, so_fam): (std.sys.IpFamily, net.sockopt.Family) = families_for_addr(addr)
+    if bind_interface is .Some(iface) && !iface.is_empty() {
+        let fd: std.os.Fd = std.sys.Net.socket(ip_fam, .Stream) catch { e => fail .Io(e) }
+        if (try net.sockopt.set_reuse_addr(fd, true)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail format_sockopt_error("SO_REUSEADDR", label, e)
+        }
+        if (try net.sockopt.set_bind_device(fd, so_fam, iface)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail format_sockopt_error("SO_BINDTODEVICE('${iface}')", label, e)
+        }
+        if (try std.sys.Net.bind(fd, addr)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        }
+        if std.os.target() is .Windows {
+            std.sys.Net.close_quiet(move fd)
+            fail .Sockopt { detail: "${label}: bind_interface is unsupported on Windows" }
+        }
+        let raw_fd: i32 = fd.borrow().raw_fd()
+        if (try std.os.Libc.listen(raw_fd, 128i32)) is .Err(errno) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Sockopt { detail: "${label}: listen() failed: errno ${std.text.show(errno)}" }
+        }
+        return fd
+    }
+    let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        e => fail .Io(e)
+    }
+    if (try net.sockopt.set_reuse_addr(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail format_sockopt_error("SO_REUSEADDR", label, e)
+    }
+    fd
+}
+
+/// Creates, configures (`SO_REUSEADDR` and optional VRF `SO_BINDTODEVICE`/`IP_BOUND_IF` via
+/// `net.sockopt`), and binds a UDP datagram socket at `addr`.
+pub fn bind_udp_listener(
+    addr: std.sys.SocketAddr,
+    bind_interface: Option<str>,
+    label: str,
+) -> std.os.Fd needs { std.sys.Net, net.sockopt.Sys } fails { Error } {
+    let (ip_fam, so_fam): (std.sys.IpFamily, net.sockopt.Family) = families_for_addr(addr)
+    let fd: std.os.Fd = std.sys.Net.socket(ip_fam, .Datagram) catch { e => fail .Io(e) }
+    if (try net.sockopt.set_reuse_addr(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail format_sockopt_error("SO_REUSEADDR", label, e)
+    }
+    if bind_interface is .Some(iface) && !iface.is_empty() {
+        if (try net.sockopt.set_bind_device(fd, so_fam, iface)) is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail format_sockopt_error("SO_BINDTODEVICE('${iface}')", label, e)
+        }
+    }
+    if (try std.sys.Net.bind(fd, addr)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
 }
 
 priv fn open_tls_server(move config: tls.ServerConfig) -> tls.Server needs { tls.Tls } fails { Error } {
@@ -340,6 +672,48 @@ priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000i64
 }
 
+priv fn record_tacacs_step_metrics(rt: Runtime, step: ConnStep, cache_hits: u64, cache_misses: u64) {
+    if step.authen_requests > 0u64 {
+        let _ = rt.metrics.tacacs_authen_requests_total.fetch_add(step.authen_requests, .Relaxed)
+    }
+    if step.authen_pass > 0u64 {
+        let _ = rt.metrics.tacacs_authen_pass_total.fetch_add(step.authen_pass, .Relaxed)
+    }
+    if step.authen_fail > 0u64 {
+        let _ = rt.metrics.tacacs_authen_fail_total.fetch_add(step.authen_fail, .Relaxed)
+    }
+    if step.authen_error > 0u64 {
+        let _ = rt.metrics.tacacs_authen_error_total.fetch_add(step.authen_error, .Relaxed)
+    }
+    if step.author_requests > 0u64 {
+        let _ = rt.metrics.tacacs_author_requests_total.fetch_add(step.author_requests, .Relaxed)
+    }
+    if step.author_pass > 0u64 {
+        let _ = rt.metrics.tacacs_author_pass_total.fetch_add(step.author_pass, .Relaxed)
+    }
+    if step.author_fail > 0u64 {
+        let _ = rt.metrics.tacacs_author_fail_total.fetch_add(step.author_fail, .Relaxed)
+    }
+    if step.author_error > 0u64 {
+        let _ = rt.metrics.tacacs_author_error_total.fetch_add(step.author_error, .Relaxed)
+    }
+    if step.acct_requests > 0u64 {
+        let _ = rt.metrics.tacacs_acct_requests_total.fetch_add(step.acct_requests, .Relaxed)
+    }
+    if step.acct_pass > 0u64 {
+        let _ = rt.metrics.tacacs_acct_pass_total.fetch_add(step.acct_pass, .Relaxed)
+    }
+    if step.acct_error > 0u64 {
+        let _ = rt.metrics.tacacs_acct_error_total.fetch_add(step.acct_error, .Relaxed)
+    }
+    if cache_hits > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_hits_total.fetch_add(cache_hits, .Relaxed)
+    }
+    if cache_misses > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_misses_total.fetch_add(cache_misses, .Relaxed)
+    }
+}
+
 priv fn process_chunk_with_runtime(
     mut conn: ConnectionState,
     chunk: [u8],
@@ -353,9 +727,11 @@ priv fn process_chunk_with_runtime(
         },
     )
     let step: ConnStep = conn.feed_and_process(chunk, config, now_unix, mut cache_snap)?
+    let (hits, misses): (u64, u64) = cache_snap.take_stats_delta()
     std.sync.Mutex.with<RuntimeState, ()>(rt.state, |mut st: RuntimeState| -> () {
         st.cache = cache_snap.clone()
     })
+    record_tacacs_step_metrics(rt, step, hits, misses)
     step
 }
 
@@ -426,6 +802,7 @@ pub fn serve_plain_connection(
     }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return }
 
+    let _ = rt.metrics.tacacs_connections_total.fetch_add(1u64, .Relaxed)
     let conn: ConnectionState = ConnectionState.new(peer_ip, cfg.clients[cidx], listener, cfg.limits)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     let last_activity: u64 = std.perf.now_ns()
@@ -501,6 +878,7 @@ pub fn serve_tls_connection(
         return
     }
 
+    let _ = rt.metrics.tacacs_connections_total.fetch_add(1u64, .Relaxed)
     let cur: tls.io.Stream = move stream
     let conn: ConnectionState = ConnectionState.new(peer_ip, cfg.clients[cidx], listener, cfg.limits)
     let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
@@ -670,21 +1048,27 @@ pub fn run_listener_loop(
     }
 }
 
-/// Runs all configured TACACS+ listeners and signal watcher using a caller-owned [[Runtime]]
-/// (allows an optional Web UI or other protocol servers to share the same live `Runtime`).
+priv fn close_all_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for old in move fds {
+        std.sys.Net.close_quiet(move old)
+    }
+}
+
+/// Runs all configured TACACS+ TCP/TLS listeners, RADIUS UDP (1812/1813) & RadSec TLS 1.3 (2083)
+/// listeners, and `SIGHUP`/`SIGINT`/`SIGTERM` signal watcher using a caller-owned [[Runtime]].
 pub fn run_daemon_with_runtime(
     rt: Runtime,
     config_path: Option<str>,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-    tls.Tls, PeerLookup, Directory, AuditSink
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+    net.sockopt.Sys, tls.Tls, PeerLookup, Directory, AuditSink
 } fails { Error } {
     let config: Config = rt.snapshot_config()
     validate_config(config)?
     rt.set_started_unix(now_unix_secs())
 
-    // Pre-read TLS PEM files for all TLS listeners so startup fails fast on missing/bad certs.
+    // Pre-read TLS PEM files for all TACACS+ TLS listeners so startup fails fast on missing/bad certs.
     let cert_pems: Vec<Vec<u8>> = []
     let key_pems: Vec<Vec<u8>> = []
     for i in 0..config.listeners.len() {
@@ -704,29 +1088,123 @@ pub fn run_daemon_with_runtime(
         }
     }
 
-    // Bind every listener socket before entering the signal-watched scope.
+    // Pre-read RadSec TLS PEM files when `[radius].enabled` and `radsec_bind` is configured.
+    let radsec_cert_pem: Vec<u8> = []
+    let radsec_key_pem: Vec<u8> = []
+    if config.radius.enabled && !config.radius.radsec_bind.is_empty() {
+        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(config.radius.radsec_cert_file, mut cb) catch { e => fail .Io(e) }
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(config.radius.radsec_key_file, mut kb) catch { e => fail .Io(e) }
+        let ts: tls.Server = build_radsec_tls_server_from_pem(cb.view_of(), kb.view_of())?
+        tls.Tls.close_server(move ts)
+        radsec_cert_pem = cb.into_vec()
+        radsec_key_pem = kb.into_vec()
+    }
+
+    // Bind every TACACS+ listener socket before entering the signal-watched scope.
     let fds: Vec<std.os.Fd> = []
     for i in 0..config.listeners.len() {
         let l: Listener = config.listeners[i]
-        let fd_res = try std.sys.Net.listen(l.bind, std.sys.ListenOptions { reuse_addr: true })
+        let fd_res = try bind_tcp_listener(l.bind, l.bind_interface, "listener '${l.name}'")
         match move fd_res {
             .Ok(fd) => fds.push(move fd),
             .Err(e) => {
-                for old in move fds { std.sys.Net.close_quiet(move old) }
-                fail .Io(e)
+                close_all_fds(move fds)
+                fail e
             },
+        }
+    }
+
+    // Bind enabled RADIUS UDP (auth_bind, acct_bind) and RadSec TCP/TLS (radsec_bind) sockets.
+    let radius_udp_fds: Vec<std.os.Fd> = []
+    let radius_udp_roles: Vec<RadiusPortRole> = []
+    let radius_udp_labels: Vec<str> = []
+    let radsec_fds: Vec<std.os.Fd> = []
+    if config.radius.enabled {
+        if !config.radius.auth_bind.is_empty() {
+            let sa: std.sys.SocketAddr = match try parse_socket_addr(config.radius.auth_bind) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
+            match move (try bind_udp_listener(sa, config.radius.bind_interface, "radius.auth_bind")) {
+                .Ok(fd) => {
+                    radius_udp_fds.push(move fd)
+                    radius_udp_roles.push(.Auth)
+                    radius_udp_labels.push("RADIUS Auth UDP on ${sa.text()}")
+                },
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
+        }
+        if !config.radius.acct_bind.is_empty() {
+            let sa: std.sys.SocketAddr = match try parse_socket_addr(config.radius.acct_bind) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
+            match move (try bind_udp_listener(sa, config.radius.bind_interface, "radius.acct_bind")) {
+                .Ok(fd) => {
+                    radius_udp_fds.push(move fd)
+                    radius_udp_roles.push(.Acct)
+                    radius_udp_labels.push("RADIUS Acct UDP on ${sa.text()}")
+                },
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
+        }
+        if !config.radius.radsec_bind.is_empty() {
+            let sa: std.sys.SocketAddr = match try parse_socket_addr(config.radius.radsec_bind) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
+            match move (try bind_tcp_listener(sa, config.radius.bind_interface, "radius.radsec_bind")) {
+                .Ok(fd) => radsec_fds.push(move fd),
+                .Err(e) => {
+                    close_all_fds(move radsec_fds)
+                    close_all_fds(move radius_udp_fds)
+                    close_all_fds(move fds)
+                    fail e
+                },
+            }
         }
     }
 
     let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
         .Ok(w) => move w,
         .Err(e) => {
-            for old in move fds { std.sys.Net.close_quiet(move old) }
+            close_all_fds(move radsec_fds)
+            close_all_fds(move radius_udp_fds)
+            close_all_fds(move fds)
             fail .Io(e)
         },
     }
     defer {
-        for old in move fds { std.sys.Net.close_quiet(move old) }
+        close_all_fds(move radsec_fds)
+        close_all_fds(move radius_udp_fds)
+        close_all_fds(move fds)
         let _ = match try std.sys.Signals.close(move sigs) { .Ok(_) => (), .Err(_) => () }
     }
 
@@ -738,10 +1216,24 @@ pub fn run_daemon_with_runtime(
             .Err(_) => (),
         }
     }
+    for i in 0..radius_udp_labels.len() {
+        let _ = match try std.sys.Stdio.write_out("blood-acs ${SERVER_VERSION}: listening ${radius_udp_labels[i]}\n") {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    if !radsec_fds.is_empty() {
+        let _ = match try std.sys.Stdio.write_out("blood-acs ${SERVER_VERSION}: listening RadSec TLS 1.3 (RFC 6614) on ${config.radius.radsec_bind}\n") {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
 
     scope {
         let n_listeners: u64 = config.listeners.len()
-        let acceptors: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(n_listeners)
+        let acceptors: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(
+            n_listeners + radius_udp_fds.len() + radsec_fds.len(),
+        )
         for i in 0..n_listeners {
             let fd_idx: u64 = i
             acceptors.push(fork {
@@ -751,6 +1243,35 @@ pub fn run_daemon_with_runtime(
                     rt,
                     cert_pems[fd_idx],
                     key_pems[fd_idx],
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            })
+        }
+        let n_rad_udp: u64 = radius_udp_fds.len()
+        for i in 0..n_rad_udp {
+            let u_idx: u64 = i
+            acceptors.push(fork {
+                let _ = match try run_radius_udp_loop(
+                    radius_udp_fds[u_idx],
+                    radius_udp_roles[u_idx],
+                    rt,
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            })
+        }
+        let n_radsec: u64 = radsec_fds.len()
+        for i in 0..n_radsec {
+            let r_idx: u64 = i
+            acceptors.push(fork {
+                let _ = match try run_radsec_listener_loop(
+                    radsec_fds[r_idx],
+                    rt,
+                    radsec_cert_pem,
+                    radsec_key_pem,
                 ) {
                     .Ok(_) => (),
                     .Err(_) => (),
@@ -815,8 +1336,8 @@ pub fn run_daemon(
     config_path: Option<str>,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-    tls.Tls, PeerLookup, Directory, AuditSink
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+    net.sockopt.Sys, tls.Tls, PeerLookup, Directory, AuditSink
 } fails { Error } {
     let rt: Runtime = Runtime.new(config)
     defer rt.close()

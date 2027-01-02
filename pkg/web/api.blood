@@ -13,6 +13,7 @@ priv const ROUTE_HEALTH: u32 = 10u32
 priv const ROUTE_LOGIN: u32 = 11u32
 priv const ROUTE_LOGOUT: u32 = 12u32
 priv const ROUTE_ME: u32 = 13u32
+priv const ROUTE_METRICS: u32 = 14u32
 
 priv const ROUTE_DASHBOARD: u32 = 20u32
 priv const ROUTE_AUDIT_LIST: u32 = 21u32
@@ -426,6 +427,33 @@ priv fn handle_health(rt: acs.Runtime, meta: Meta) -> http.Response needs { std.
     json_resp(200u16, w.finish())
 }
 
+priv fn handle_metrics(req: http.Request, rt: acs.Runtime, now_unix: i64) -> http.Response {
+    let cfg: acs.Config = rt.snapshot_config()
+    if cfg.web is .Some(wc) {
+        if wc.metrics_token is .Some(expected_tok) && !expected_tok.is_empty() {
+            let auth_hdr: str = req.header("Authorization") ?? ""
+            let ab: [u8] = auth_hdr
+            let has_bearer: bool = ab.len() > 7u64
+                && ab.len() <= 4096u64
+                && std.text.eq_ignore_ascii_case(auth_hdr[0u64..7u64], "Bearer ")
+            let authorized: bool = if has_bearer {
+                let provided_tok: str = auth_hdr[7u64..ab.len()].trim()
+                let redacted: std.Redacted<str> = std.Redacted.new<str>(expected_tok)
+                redacted.eq_str(provided_tok)
+            } else {
+                false
+            }
+            if !authorized {
+                return err_resp(401u16, "unauthorized", "Valid Bearer token required")
+                    .with_header("WWW-Authenticate", "Bearer realm=\"blood-acs-metrics\"")
+            }
+        }
+    }
+    let body: str = acs.render_prometheus_metrics(rt.metrics_snapshot(), now_unix)
+    http.Response.text(200u16, move body)
+        .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
 priv fn handle_login(
     req: http.Request,
     rt: acs.Runtime,
@@ -656,6 +684,7 @@ priv fn handle_inventory_get(rt: acs.Runtime, store: Store) -> http.Response nee
         w.key("cidrs")
         write_cidr_array(mut w, c.cidrs.view_of())
         w.field_bool("secret_set", !c.secret.is_empty())
+        w.field_bool("radius_secret_set", c.radius_secret is .Some(_))
         match c.single_connect {
             .Some(v) => w.field_bool("single_connect", v),
             .None => w.field_null("single_connect"),
@@ -728,10 +757,19 @@ priv fn handle_client_upsert(
     } else {
         ""
     }
+    let radius_secret_in: str = j_str(body, "radius_secret", "")
+    let final_radius_secret: Option<str> = if !radius_secret_in.is_empty() {
+        .Some(radius_secret_in)
+    } else if existing_idx is .Some(idx) {
+        next_config.clients[idx].radius_secret.clone()
+    } else {
+        .None
+    }
     let nas: acs.NasClient = acs.NasClient {
         name: name.clone(),
         cidrs,
         secret: final_secret,
+        radius_secret: final_radius_secret,
         single_connect: j_opt_bool(body, "single_connect"),
         welcome_banner: j_str(body, "welcome_banner", ""),
         reject_banner: j_str(body, "reject_banner", ""),
@@ -1286,6 +1324,20 @@ priv fn handle_groups_list(rt: acs.Runtime) -> http.Response {
             },
             .None => w.field_null("time_window"),
         }
+        match g.radius_filter_id {
+            .Some(fid) => w.field_str("radius_filter_id", fid),
+            .None => w.field_null("radius_filter_id"),
+        }
+        match g.radius_service_type {
+            .Some(rst) => w.field_u64("radius_service_type", rst.to_u64()),
+            .None => w.field_null("radius_service_type"),
+        }
+        match g.radius_session_timeout {
+            .Some(rsto) => w.field_u64("radius_session_timeout", rsto.to_u64()),
+            .None => w.field_null("radius_session_timeout"),
+        }
+        w.key("radius_avpairs")
+        write_str_array(mut w, g.radius_avpairs.view_of())
         w.key("services")
         w.begin_array()
         for j in 0..g.services.len() {
@@ -1439,6 +1491,51 @@ priv fn handle_group_upsert(
             }
         }
     }
+    let prev_rad_fid: Option<str> = match existing_idx {
+        .Some(idx) => next_config.groups[idx].radius_filter_id.clone(),
+        .None => .None,
+    }
+    let prev_rad_st: Option<u32> = match existing_idx {
+        .Some(idx) => next_config.groups[idx].radius_service_type,
+        .None => .None,
+    }
+    let prev_rad_sto: Option<u32> = match existing_idx {
+        .Some(idx) => next_config.groups[idx].radius_session_timeout,
+        .None => .None,
+    }
+    let prev_rad_avs: Vec<str> = match existing_idx {
+        .Some(idx) => next_config.groups[idx].radius_avpairs.clone(),
+        .None => [],
+    }
+    let rad_fid: Option<str> = if body.get_view("radius_filter_id") is .Some(_) {
+        match j_opt_str(body, "radius_filter_id") {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        }
+    } else {
+        prev_rad_fid
+    }
+    let rad_st: Option<u32> = if body.get_view("radius_service_type") is .Some(_) {
+        match j_opt_i64(body, "radius_service_type") {
+            .Some(n) if n > 0i64 && n <= 4_294_967_295i64 => .Some(n.to_u32()),
+            _ => .None,
+        }
+    } else {
+        prev_rad_st
+    }
+    let rad_sto: Option<u32> = if body.get_view("radius_session_timeout") is .Some(_) {
+        match j_opt_i64(body, "radius_session_timeout") {
+            .Some(n) if n >= 0i64 && n <= 4_294_967_295i64 => .Some(n.to_u32()),
+            _ => .None,
+        }
+    } else {
+        prev_rad_sto
+    }
+    let rad_avs: Vec<str> = if body.get_view("radius_avpairs") is .Some(_) {
+        j_str_vec(body, "radius_avpairs")
+    } else {
+        prev_rad_avs
+    }
     let group: acs.PolicyGroup = acs.PolicyGroup {
         name: name.clone(),
         parent_groups: j_str_vec(body, "parents"),
@@ -1450,6 +1547,10 @@ priv fn handle_group_upsert(
         allowed_clients: j_str_vec(body, "allowed_clients"),
         allowed_rem_cidrs: rem_cidrs,
         time_window: tw_opt,
+        radius_filter_id: rad_fid,
+        radius_service_type: rad_st,
+        radius_session_timeout: rad_sto,
+        radius_avpairs: rad_avs,
     }
     if existing_idx is .Some(idx) {
         next_config.groups[idx] = group
@@ -1898,6 +1999,7 @@ pub layer WebExchange(
         b.add(http.Method.Get, "/assets/app.js", ROUTE_JS)?
 
         b.add(http.Method.Get, "/api/v1/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/metrics", ROUTE_METRICS)?
         b.add(http.Method.Post, "/api/v1/auth/login", ROUTE_LOGIN)?
         b.add(http.Method.Post, "/api/v1/auth/logout", ROUTE_LOGOUT)?
         b.add(http.Method.Get, "/api/v1/auth/me", ROUTE_ME)?
@@ -1971,6 +2073,9 @@ pub layer WebExchange(
         }
         if rid == ROUTE_ME {
             return .Reply(handle_me(req, auth, meta, now_unix))
+        }
+        if rid == ROUTE_METRICS {
+            return .Reply(handle_metrics(req, rt, now_unix))
         }
 
         // Unmatched route handling (404 / 405).

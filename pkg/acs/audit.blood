@@ -130,6 +130,12 @@ pub fn build_syslog_message(acct: AccountingConfig, event: AuditEvent) -> net.sy
         summary.push("]")
     }
 
+    let sd_id: str = if event.service == "radius" || event.service == "radsec" {
+        "radius@32473"
+    } else {
+        "tacacs@32473"
+    }
+
     net.syslog.Message {
         facility: acct.syslog_facility,
         severity: sev,
@@ -138,7 +144,7 @@ pub fn build_syslog_message(acct: AccountingConfig, event: AuditEvent) -> net.sy
         hostname: .Some(acct.hostname.clone()),
         app_name: .Some(acct.app_name.clone()),
         msg_id: .Some(event.kind.label()),
-        structured_data: [net.syslog.SdElement { id: "tacacs@32473", params }],
+        structured_data: [net.syslog.SdElement { id: sd_id, params }],
         msg: summary,
     }
 }
@@ -152,9 +158,10 @@ priv fn should_log_event(acct: AccountingConfig, kind: AuditKind) -> bool {
     }
 }
 
-/// Service for emitting structured TACACS+ audit and RFC 8907 accounting records.
+/// Service for emitting structured AAA audit and TACACS+ / RADIUS accounting records.
 pub shareable service AuditSink {
     fn record(acct: AccountingConfig, event: AuditEvent)
+    fn touch_client(_client_name: str, _timestamp_unix: i64) {}
 }
 
 /// Silent no-op [[AuditSink]] layer for unit tests.

@@ -6,7 +6,7 @@ priv const EXIT_ERR: u8 = 1
 priv const EXIT_USAGE: u8 = 2
 
 priv fn render_help() -> str {
-    "blood-acs ${acs.SERVER_VERSION} — Clean-room Access Control Server (TACACS+ RFC 8907 / RFC 9887 + LDAPv3/AD)
+    "blood-acs ${acs.SERVER_VERSION} — Clean-room Access Control Server (TACACS+ RFC 8907/9887, RADIUS/RadSec RFC 2865/2866/6614, LDAPv3/AD)
 
 USAGE:
   blood-acs --config <path>              Start the AAA server (SIGHUP reloads config)
@@ -47,7 +47,7 @@ priv fn run_web_and_tacacs_scoped(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory, http.SseHub
+    std.os.Libc, std.tasks.Tasks, net.sockopt.Sys, tls.Tls, acs.PeerLookup, acs.Directory, http.SseHub
 } {
     provide { acs.web.WebAuditSink(store) } {
         let web_err: Option<acs.Error> = .None
@@ -119,7 +119,7 @@ priv fn run_with_web_ui(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory
+    std.os.Libc, std.tasks.Tasks, net.sockopt.Sys, tls.Tls, acs.PeerLookup, acs.Directory
 } {
     let store: acs.web.Store = match try acs.web.Store.open(web_config.db_path) {
         .Ok(s) => s,
@@ -196,7 +196,7 @@ pub fn run_cli(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots,
-    std.tasks.Tasks, tls.Tls, acs.PeerLookup, acs.Directory, acs.AuditSink
+    std.os.Libc, std.tasks.Tasks, net.sockopt.Sys, tls.Tls, acs.PeerLookup, acs.Directory, acs.AuditSink
 } {
     let config_path: Option<str> = .None
     let check_only: bool = false
@@ -344,6 +344,18 @@ pub fn run_cli(
                 }
             }
         }
+        if !loaded_config.radius.radsec_bind.is_empty() {
+            match try acs.load_radsec_tls_server_from_pem(
+                loaded_config.radius.radsec_cert_file,
+                loaded_config.radius.radsec_key_file,
+            ) {
+                .Ok(ts) => tls.Tls.close_server(move ts),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("blood-acs: RadSec TLS cert/key check failed: ${std.text.show(e)}")
+                    return EXIT_ERR
+                },
+            }
+        }
         if loaded_config.web is .Some(wc) {
             if wc.enabled && wc.tls {
                 match try acs.load_tls_server_from_pem(wc.cert_pem_path, wc.key_pem_path) {
@@ -355,11 +367,12 @@ pub fn run_cli(
                 }
             }
         }
+        let rad_note: str = if loaded_config.radius.enabled { ", radius enabled" } else { "" }
         let web_note: str = match loaded_config.web {
             .Some(wc) if wc.enabled => ", web UI enabled on ${wc.bind.text()}",
             _ => "",
         }
-        write_stdout("ok: config '${path}' valid (${loaded_config.listeners.len()} listener(s), ${loaded_config.clients.len()} client group(s), ${loaded_config.groups.len()} group(s), ${loaded_config.users.len()} local user(s)${web_note})\n")
+        write_stdout("ok: config '${path}' valid (${loaded_config.listeners.len()} listener(s), ${loaded_config.clients.len()} client group(s), ${loaded_config.groups.len()} group(s), ${loaded_config.users.len()} local user(s)${rad_note}${web_note})\n")
         return EXIT_OK
     }
 
@@ -384,6 +397,7 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,
+        net.sockopt.Sys,
         tls.awslc.Sys,
         tls.awslc.Live,
         acs.PeerLookup.Live,

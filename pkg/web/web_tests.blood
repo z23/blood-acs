@@ -233,6 +233,28 @@ test "SQLite Store audit queries, SQLi safety, metrics, revisions, NAS meta, and
 test "render_config_toml round-trips complete Config cleanly through parse_config" {
     provide { std.sys.Host } {
         let orig: acs.Config = test_sample_config(false)
+        orig.listeners[0].bind_interface = .Some("mgmt0")
+        orig.radius = acs.RadiusConfig {
+            enabled: true,
+            auth_bind: "0.0.0.0:1812",
+            acct_bind: "0.0.0.0:1813",
+            radsec_bind: "0.0.0.0:2083",
+            radsec_cert_file: "/etc/blood-acs/radsec.crt",
+            radsec_key_file: "/etc/blood-acs/radsec.key",
+            require_message_authenticator: true,
+            bind_interface: .Some("mgmt0"),
+        }
+        orig.clients[0].radius_secret = .Some("radius-dedicated-secret")
+        orig.groups[1].radius_filter_id = .Some("ACL-NETOPS")
+        orig.groups[1].radius_service_type = .Some(6u32)
+        orig.groups[1].radius_session_timeout = .Some(28800u32)
+        orig.groups[1].radius_avpairs = ["shell:priv-lvl=15"]
+        if orig.web is .Some(wc0) {
+            let wc1: acs.WebConfig = wc0.clone()
+            wc1.bind_interface = .Some("mgmt0")
+            wc1.metrics_token = .Some("prom-metrics-token")
+            orig.web = .Some(wc1)
+        }
         let rendered: str = acs.render_config_toml(orig)
         let reparsed: acs.Config = acs.parse_config(rendered)?
         assert reparsed == orig
@@ -467,6 +489,52 @@ priv fn run_live_web_client_checks(
     let r_csv: http.ClientResponse = http.Client.execute(req_csv)?
     assert r_csv.status == 200u16
     assert str_contains_sub(r_csv.text()?, "config_apply")
+
+    // 5. Prometheus GET /metrics: open when metrics_token is None, then constant-time Bearer auth after live reload!
+    let r_m_open: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/metrics"))?
+    assert r_m_open.status == 200u16
+    assert r_m_open.header("Content-Type") == .Some("text/plain; version=0.0.4; charset=utf-8")
+    let open_body: str = r_m_open.text()?
+    assert str_contains_sub(open_body, "blood_acs_info{version=\"0.2.0\"} 1")
+    assert str_contains_sub(open_body, "blood_acs_radius_access_requests_total ")
+    assert str_contains_sub(open_body, "blood_acs_tacacs_authen_requests_total ")
+    assert str_contains_sub(open_body, "blood_acs_ldap_group_cache_hits_total ")
+
+    // Enable metrics_token live on Runtime.
+    let tok_cfg: acs.Config = rt.snapshot_config()
+    if tok_cfg.web is .Some(wc_prev) {
+        let wc_next: acs.WebConfig = wc_prev.clone()
+        wc_next.metrics_token = .Some("prom-s3cr3t-token")
+        tok_cfg.web = .Some(wc_next)
+        let _ = rt.reload_config(tok_cfg)
+    }
+
+    // Missing Authorization header -> 401 with WWW-Authenticate: Bearer realm="blood-acs-metrics".
+    let r_m_noauth: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${base}/metrics"))?
+    assert r_m_noauth.status == 401u16
+    assert r_m_noauth.header("WWW-Authenticate") == .Some("Bearer realm=\"blood-acs-metrics\"")
+
+    // Wrong Bearer token -> 401.
+    let req_m_bad: http.ClientRequest = match try http.ClientRequest.get("${base}/metrics")
+        .with_header("Authorization", "Bearer wrong-token")
+    {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r_m_bad: http.ClientResponse = http.Client.execute(req_m_bad)?
+    assert r_m_bad.status == 401u16
+    assert r_m_bad.header("WWW-Authenticate") == .Some("Bearer realm=\"blood-acs-metrics\"")
+
+    // Matching Bearer token -> 200 OK Prometheus text exposition!
+    let req_m_ok: http.ClientRequest = match try http.ClientRequest.get("${base}/metrics")
+        .with_header("Authorization", "Bearer prom-s3cr3t-token")
+    {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r_m_ok: http.ClientResponse = http.Client.execute(req_m_ok)?
+    assert r_m_ok.status == 200u16
+    assert str_contains_sub(r_m_ok.text()?, "blood_acs_config_reloads_total ")
 }
 
 priv fn run_live_web_scenario(
@@ -477,7 +545,8 @@ priv fn run_live_web_scenario(
     meta: Meta,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, acs.Directory, http.SseHub, http.Client
+    std.sys.Dns, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys, tls.Tls,
+    acs.Directory, http.SseHub, http.Client
 } fails { acs.Error, http.ClientError } {
     let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
     defer handle.release()
@@ -524,7 +593,9 @@ priv fn run_live_web_scenario(
 test "live loopback HTTP Web UI end-to-end auth, RBAC, CSRF, simulator, CRUD, hot-reload, rollback, and CSV" {
     provide {
         std.sys.Host,
+        std.os.Libc,
         std.tasks.PoolTasks,
+        net.sockopt.Sys,
         tls.Disabled,
         acs.Directory.Disabled,
         http.DnsLookup,
@@ -557,7 +628,8 @@ priv fn run_readonly_checks(
     meta: Meta,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, acs.Directory, http.SseHub, http.Client
+    std.sys.Dns, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys, tls.Tls,
+    acs.Directory, http.SseHub, http.Client
 } fails { acs.Error, http.ClientError } {
     let (bound, handle): (http.BoundServer, http.ServerHandle) = bind_web_server(web_config)?
     defer handle.release()
@@ -645,7 +717,9 @@ priv fn run_readonly_checks(
 test "Web UI read_only mode blocks mutations even for Admin while allowing Simulator" {
     provide {
         std.sys.Host,
+        std.os.Libc,
         std.tasks.PoolTasks,
+        net.sockopt.Sys,
         tls.Disabled,
         acs.Directory.Disabled,
         http.DnsLookup,
@@ -665,5 +739,94 @@ test "Web UI read_only mode blocks mutations even for Admin while allowing Simul
             let meta: Meta = Meta { config_path: .None, read_only: true, bind_label: "127.0.0.1:0", tls: false }
             run_readonly_checks(rt, store, auth, wc, meta)?
         }
+    }
+}
+
+priv fn run_web_audit_sink_radius_checks(
+    store: Store,
+) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+    acs.Directory, http.SseHub
+} fails { acs.Error } {
+    provide { WebAuditSink(store) } {
+        let cfg: acs.Config = acs.Config {
+            radius: acs.RadiusConfig { enabled: true },
+            clients: [
+                acs.NasClient {
+                    name: "bng-core01",
+                    cidrs: [acs.parse_cidr("127.0.0.1/32")?],
+                    secret: "rad-key",
+                },
+            ],
+            groups: [
+                acs.PolicyGroup {
+                    name: "netops",
+                    radius_filter_id: .Some("ACL-NETOPS"),
+                },
+            ],
+            users: [
+                acs.LocalUser {
+                    username: "alice",
+                    password: .Clear { value: "pw123" },
+                    groups: ["netops"],
+                },
+            ],
+        }
+        let rt: acs.Runtime = acs.Runtime.new(cfg)
+        defer rt.close()
+
+        let peer_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+        // 1. Status-Server health probe touches NAS inventory hit counter without creating an audit row.
+        let st_wire: Vec<u8> = net.radius.encode_request(
+            net.radius.Packet { code: .StatusServer, id: 1u8, authenticator: [0x22u8; 16] },
+            "rad-key",
+            true,
+        ) catch { e => fail acs.Error.Radius(e) }
+        let st_step: acs.RadiusStep = acs.process_radius_packet_with_runtime(
+            st_wire.view_of(), peer_ip, .Auth, rt,
+        )
+        assert st_step.status_server_requests == 1u64 && st_step.reply_wire is .Some(_)
+
+        // 2. Signed Accounting-Request writes structured SQLite audit row and increments hit counter.
+        let acct_wire: Vec<u8> = net.radius.encode_request(
+            net.radius.Packet {
+                code: .AccountingRequest,
+                id: 2u8,
+                attrs: [
+                    net.radius.Attribute.u32(net.radius.ATTR_ACCT_STATUS_TYPE, net.radius.ACCT_STATUS_STOP),
+                    net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                    net.radius.Attribute.text(net.radius.ATTR_ACCT_SESSION_ID, "s42"),
+                    net.radius.Attribute.u32(net.radius.ATTR_ACCT_INPUT_OCTETS, 500u32),
+                ],
+            },
+            "rad-key",
+            false,
+        ) catch { e => fail acs.Error.Radius(e) }
+        let acct_step: acs.RadiusStep = acs.process_radius_packet_with_runtime(
+            acct_wire.view_of(), peer_ip, .Acct, rt,
+        )
+        assert acct_step.accounting_requests == 1u64 && acct_step.reply_wire is .Some(_)
+
+        let metas: Vec<NasMeta> = store.list_nas_meta()?
+        assert metas.len() == 1u64
+        assert metas[0].client_name == "bng-core01"
+        assert metas[0].hit_count == 2i64
+        let page: AuditPage = store.query_audit(AuditFilter { kind: "acct", limit: 10u64 })?
+        assert page.total == 1i64
+        assert page.items[0].service == "radius"
+        assert page.items[0].action == "stop"
+        assert str_contains_sub(page.items[0].args_json, "acct_input_octets=500")
+    }
+}
+
+test "WebAuditSink records RADIUS Accounting-Request and Status-Server NAS inventory hit counters in SQLite" {
+    provide {
+        std.sys.Host,
+        acs.Directory.Disabled,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}),
+    } {
+        let store: Store = Store.open(":memory:")?
+        defer store.close()
+        run_web_audit_sink_radius_checks(store)?
     }
 }

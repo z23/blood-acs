@@ -1,5 +1,5 @@
 /// TOML configuration loader, `${ENV_VAR}` secret expansion, and eager semantic validator
-/// (`namespace acs`). Zero FFI, zero `std.Unsafe`.
+/// (`namespace acs`). Zero custom C files, zero `std.Unsafe`.
 namespace acs
 
 /// Expands `${VAR}` placeholders using `std.sys.Env.var`, failing `.Config` if a referenced
@@ -55,9 +55,33 @@ priv fn parse_cidrs_field(tbl: toml.Value, key: str) -> Vec<Cidr> fails { Error 
     out
 }
 
-priv fn parse_socket_addr(raw: str) -> std.sys.SocketAddr fails { Error } {
+pub fn parse_socket_addr(raw: str) -> std.sys.SocketAddr fails { Error } {
     std.sys.SocketAddr.parse_bytes(raw) catch {
         std.Malformed { .. } => fail .BadAddress { value: raw.clone() }
+    }
+}
+
+priv fn parse_bind_interface(tbl: toml.Value) -> Option<str> {
+    match tbl.get_str("bind_interface") {
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn validate_bind_interface(opt: Option<str>, section: str) fails { Error } {
+    let .Some(iface) = opt else { return }
+    let b: [u8] = iface
+    if b.is_empty() || b.len() >= 16u64 {
+        fail .Config { detail: "${section}: bind_interface '${iface}' must be 1..=15 ASCII characters" }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c >= 0x7fu8 || c == 0x2fu8 {
+            fail .Config { detail: "${section}: bind_interface '${iface}' contains invalid character" }
+        }
     }
 }
 
@@ -218,6 +242,7 @@ priv fn parse_listeners(doc: toml.Value) -> Vec<Listener> fails { Error } {
         let key_pem_path: str = t.get_str("key_pem") ?? ""
         let single_connect: bool = t.get_bool("single_connect") ?? true
         let allow_unencrypted: bool = t.get_bool("allow_unencrypted") ?? false
+        let bind_interface: Option<str> = parse_bind_interface(t)
         if tls_on && (cert_pem_path.is_empty() || key_pem_path.is_empty()) {
             fail .Config { detail: "TLS listener '${name}' requires both 'cert_pem' and 'key_pem'" }
         }
@@ -229,13 +254,41 @@ priv fn parse_listeners(doc: toml.Value) -> Vec<Listener> fails { Error } {
             key_pem_path,
             single_connect,
             allow_unencrypted,
+            bind_interface,
         })
     }
     out
 }
 
+priv fn parse_radius(doc: toml.Value) -> RadiusConfig {
+    let .Some(t) = doc.get_table("radius") else { return RadiusConfig {} }
+    let d: RadiusConfig = RadiusConfig {}
+    let cert_file: str = match t.get_str("radsec_cert_file") {
+        .Some(v) => v,
+        .None => t.get_str("radsec_cert_pem") ?? "",
+    }
+    let key_file: str = match t.get_str("radsec_key_file") {
+        .Some(v) => v,
+        .None => t.get_str("radsec_key_pem") ?? "",
+    }
+    RadiusConfig {
+        enabled: t.get_bool("enabled") ?? d.enabled,
+        auth_bind: t.get_str("auth_bind") ?? d.auth_bind,
+        acct_bind: t.get_str("acct_bind") ?? d.acct_bind,
+        radsec_bind: t.get_str("radsec_bind") ?? d.radsec_bind,
+        radsec_cert_file: cert_file,
+        radsec_key_file: key_file,
+        require_message_authenticator: t.get_bool("require_message_authenticator") ?? d.require_message_authenticator,
+        bind_interface: parse_bind_interface(t),
+    }
+}
+
 priv fn parse_clients(doc: toml.Value) -> Vec<NasClient> needs { std.sys.Env } fails { Error } {
-    let .Some(items) = doc.get_array("client") else { return [] }
+    let items_opt: Option<Vec<toml.Value>> = match doc.get_array("client") {
+        .Some(arr) => .Some(arr),
+        .None => doc.get_array("clients"),
+    }
+    let .Some(items) = items_opt else { return [] }
     let out: Vec<NasClient> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
         let t: toml.Value = items[i]
@@ -246,10 +299,18 @@ priv fn parse_clients(doc: toml.Value) -> Vec<NasClient> needs { std.sys.Env } f
         }
         let raw_secret: str = t.get_str("secret") ?? ""
         let secret: str = expand_env_vars(raw_secret)?
+        let radius_secret: Option<str> = match t.get_str("radius_secret") {
+            .Some(raw_rs) => {
+                let exp: str = expand_env_vars(raw_rs)?
+                if exp.is_empty() { .None } else { .Some(exp) }
+            },
+            .None => .None,
+        }
         out.push(NasClient {
             name,
             cidrs,
             secret,
+            radius_secret,
             single_connect: t.get_bool("single_connect"),
             welcome_banner: t.get_str("welcome_banner") ?? "",
             reject_banner: t.get_str("reject_banner") ?? "",
@@ -328,7 +389,11 @@ priv fn parse_ldap(doc: toml.Value) -> Option<LdapConfig> needs { std.sys.Env } 
 }
 
 priv fn parse_groups(doc: toml.Value) -> Vec<PolicyGroup> needs { std.sys.Env } fails { Error } {
-    let .Some(items) = doc.get_array("group") else { return [] }
+    let items_opt: Option<Vec<toml.Value>> = match doc.get_array("group") {
+        .Some(arr) => .Some(arr),
+        .None => doc.get_array("groups"),
+    }
+    let .Some(items) = items_opt else { return [] }
     let out: Vec<PolicyGroup> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
         let t: toml.Value = items[i]
@@ -386,6 +451,19 @@ priv fn parse_groups(doc: toml.Value) -> Vec<PolicyGroup> needs { std.sys.Env } 
             .Some(tw) => .Some(parse_time_window(tw)?),
             .None => .None,
         }
+        let radius_filter_id: Option<str> = match t.get_str("radius_filter_id") {
+            .Some(fid) => if fid.is_empty() { .None } else { .Some(fid) },
+            .None => .None,
+        }
+        let radius_service_type: Option<u32> = match t.get_int("radius_service_type") {
+            .Some(v) => .Some(parse_u32_pos(v, "group.${name}.radius_service_type")?),
+            .None => .None,
+        }
+        let radius_session_timeout: Option<u32> = match t.get_int("radius_session_timeout") {
+            .Some(v) => .Some(parse_u32_pos(v, "group.${name}.radius_session_timeout")?),
+            .None => .None,
+        }
+        let radius_avpairs: Vec<str> = get_str_vec(t, "radius_avpairs")?
         out.push(PolicyGroup {
             name,
             parent_groups: get_str_vec(t, "parents")?,
@@ -397,13 +475,21 @@ priv fn parse_groups(doc: toml.Value) -> Vec<PolicyGroup> needs { std.sys.Env } 
             allowed_clients: get_str_vec(t, "allowed_clients")?,
             allowed_rem_cidrs: parse_cidrs_field(t, "allowed_rem_cidrs")?,
             time_window,
+            radius_filter_id,
+            radius_service_type,
+            radius_session_timeout,
+            radius_avpairs,
         })
     }
     out
 }
 
 priv fn parse_users(doc: toml.Value) -> Vec<LocalUser> needs { std.sys.Env } fails { Error } {
-    let .Some(items) = doc.get_array("user") else { return [] }
+    let items_opt: Option<Vec<toml.Value>> = match doc.get_array("user") {
+        .Some(arr) => .Some(arr),
+        .None => doc.get_array("users"),
+    }
+    let .Some(items) = items_opt else { return [] }
     let out: Vec<LocalUser> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
         let t: toml.Value = items[i]
@@ -488,6 +574,13 @@ priv fn parse_web(doc: toml.Value) -> Option<WebConfig> needs { std.sys.Env } fa
         .Some(v) => parse_u64_pos(v, "web.session_ttl_secs")?,
         .None => 28_800u64,
     }
+    let metrics_token: Option<str> = match t.get_str("metrics_token") {
+        .Some(raw_mt) => {
+            let exp: str = expand_env_vars(raw_mt)?
+            if exp.is_empty() { .None } else { .Some(exp) }
+        },
+        .None => .None,
+    }
     let admins: Vec<WebAdmin> = []
     if t.get_array("admin") is .Some(aitems) {
         for i in 0..aitems.len() {
@@ -520,6 +613,8 @@ priv fn parse_web(doc: toml.Value) -> Option<WebConfig> needs { std.sys.Env } fa
         session_ttl_secs,
         admins,
         ldap_admin_groups: get_str_vec(t, "ldap_admin_groups")?,
+        bind_interface: parse_bind_interface(t),
+        metrics_token,
     })
 }
 
@@ -590,10 +685,11 @@ priv fn check_group_cycle(
     color[idx] = 2u8
 }
 
-/// Validates cross-references, regex compilation, secrets, and group inheritance DAG on `config`.
+/// Validates cross-references, regex compilation, secrets, RADIUS/RadSec addresses & certs,
+/// VRF interface names, and group inheritance DAG on `config`.
 pub fn validate_config(config: Config) fails { Error } {
-    if config.listeners.is_empty() {
-        fail .Config { detail: "configuration must define at least one [[listener]]" }
+    if config.listeners.is_empty() && !config.radius.enabled {
+        fail .Config { detail: "configuration must define at least one [[listener]] or enable [radius]" }
     }
     if config.clients.is_empty() {
         fail .Config { detail: "configuration must define at least one [[client]]" }
@@ -601,6 +697,10 @@ pub fn validate_config(config: Config) fails { Error } {
     let has_non_tls_encrypted: bool = false
     for i in 0..config.listeners.len() {
         let l: Listener = config.listeners[i]
+        validate_bind_interface(l.bind_interface, "listener '${l.name}'")?
+        if l.tls && (l.cert_pem_path.is_empty() || l.key_pem_path.is_empty()) {
+            fail .Config { detail: "TLS listener '${l.name}' requires both 'cert_pem' and 'key_pem'" }
+        }
         if !l.tls && !l.allow_unencrypted {
             has_non_tls_encrypted = true
         }
@@ -615,12 +715,60 @@ pub fn validate_config(config: Config) fails { Error } {
         }
     }
 
-    // Check duplicate group names and compile every command/arg regex eagerly.
+    // Validate [radius] section (binds, RadSec TLS PEM paths, VRF interface, and UDP client secrets).
+    validate_bind_interface(config.radius.bind_interface, "[radius]")?
+    if !config.radius.auth_bind.is_empty() {
+        let _ = parse_socket_addr(config.radius.auth_bind)?
+    }
+    if !config.radius.acct_bind.is_empty() {
+        let _ = parse_socket_addr(config.radius.acct_bind)?
+    }
+    if !config.radius.radsec_bind.is_empty() {
+        let _ = parse_socket_addr(config.radius.radsec_bind)?
+        if config.radius.radsec_cert_file.is_empty() || config.radius.radsec_key_file.is_empty() {
+            fail .Config {
+                detail: "[radius] with non-empty 'radsec_bind' requires both 'radsec_cert_file' and 'radsec_key_file'",
+            }
+        }
+    }
+    if config.radius.enabled {
+        if config.radius.auth_bind.is_empty()
+            && config.radius.acct_bind.is_empty()
+            && config.radius.radsec_bind.is_empty()
+        {
+            fail .Config {
+                detail: "[radius] enabled = true requires at least one of 'auth_bind', 'acct_bind', or 'radsec_bind'",
+            }
+        }
+        let has_radius_udp: bool = !config.radius.auth_bind.is_empty() || !config.radius.acct_bind.is_empty()
+        if has_radius_udp {
+            for i in 0..config.clients.len() {
+                if config.clients[i].effective_radius_secret(false).is_empty() {
+                    fail .Config {
+                        detail: "client '${config.clients[i].name}' requires a non-empty 'radius_secret' or 'secret' for UDP RADIUS",
+                    }
+                }
+            }
+        }
+    }
+
+    // Check duplicate group names, compile command/arg regexes eagerly, and validate RADIUS VSA bounds.
     for i in 0..config.groups.len() {
         let g: PolicyGroup = config.groups[i]
         for j in (i + 1u64)..config.groups.len() {
             if config.groups[j].name == g.name {
                 fail .Config { detail: "duplicate group name '${g.name}'" }
+            }
+        }
+        if g.radius_service_type is .Some(0u32) {
+            fail .Config { detail: "group '${g.name}' radius_service_type must be > 0" }
+        }
+        for av_idx in 0..g.radius_avpairs.len() {
+            let av: str = g.radius_avpairs[av_idx]
+            if av.is_empty() || av.len() > 247u64 {
+                fail .Config {
+                    detail: "group '${g.name}' radius_avpairs[${av_idx}] must be 1..=247 bytes",
+                }
             }
         }
         for k in 0..g.cmd_rules.len() {
@@ -679,17 +827,20 @@ pub fn validate_config(config: Config) fails { Error } {
     }
 
     // Validate optional [web] section.
-    if config.web is .Some(wcfg) && wcfg.enabled {
-        if wcfg.admins.is_empty() && wcfg.ldap_admin_groups.is_empty() {
-            fail .Config { detail: "[web] requires at least one [[web.admin]] or 'ldap_admin_groups' entry" }
-        }
-        if !wcfg.ldap_admin_groups.is_empty() && config.ldap is .None {
-            fail .Config { detail: "[web] specifies 'ldap_admin_groups' but [ldap] is not configured" }
-        }
-        for i in 0..wcfg.admins.len() {
-            for j in (i + 1u64)..wcfg.admins.len() {
-                if wcfg.admins[i].username == wcfg.admins[j].username {
-                    fail .Config { detail: "duplicate web.admin username '${wcfg.admins[i].username}'" }
+    if config.web is .Some(wcfg) {
+        validate_bind_interface(wcfg.bind_interface, "[web]")?
+        if wcfg.enabled {
+            if wcfg.admins.is_empty() && wcfg.ldap_admin_groups.is_empty() {
+                fail .Config { detail: "[web] requires at least one [[web.admin]] or 'ldap_admin_groups' entry" }
+            }
+            if !wcfg.ldap_admin_groups.is_empty() && config.ldap is .None {
+                fail .Config { detail: "[web] specifies 'ldap_admin_groups' but [ldap] is not configured" }
+            }
+            for i in 0..wcfg.admins.len() {
+                for j in (i + 1u64)..wcfg.admins.len() {
+                    if wcfg.admins[i].username == wcfg.admins[j].username {
+                        fail .Config { detail: "duplicate web.admin username '${wcfg.admins[i].username}'" }
+                    }
                 }
             }
         }
@@ -703,6 +854,7 @@ pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { Error } {
     }
     let cfg: Config = Config {
         listeners: parse_listeners(doc)?,
+        radius: parse_radius(doc),
         clients: parse_clients(doc)?,
         users: parse_users(doc)?,
         groups: parse_groups(doc)?,
@@ -717,7 +869,7 @@ pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { Error } {
     cfg
 }
 
-/// Reads, parses, and validates a TACACS+ server TOML configuration file from disk.
+/// Reads, parses, and validates an Access Control Server TOML configuration file from disk.
 pub fn load_config_file(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let text: str = std.sys.Fs.read_text(path) catch {
         std.Malformed { .. } => fail .Config { detail: "config file '${path}' is not valid UTF-8" },

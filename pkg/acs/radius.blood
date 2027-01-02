@@ -1,0 +1,1117 @@
+/// Pure/sans-I/O RADIUS (RFC 2865 / 2866 / 3579 / 5997) and RadSec (RFC 6614) AAA engine
+/// (`namespace acs`), built directly on `net.radius`:
+/// - Longest-prefix IPv4/IPv6 CIDR NAS client lookup (`::ffff:a.b.c.d` unwrapped)
+/// - Strict `Message-Authenticator` (Attribute 80) verification and signing (Blast-RADIUS defense)
+/// - PAP (local Argon2id/PBKDF2/SHA-256/clear + LDAPv3/AD bind), CHAP (MD5), MS-CHAPv2 (+ MPPE
+///   send/recv keys & encryption policy/types VSAs), and stateful multi-round EAP-MD5
+/// - Shared RBAC group resolution, source CIDR / NAS / UTC time-window / expiry checks, and
+///   RADIUS reply policy attributes (`Class`, `Filter-Id`, `Service-Type`, `Session-Timeout`,
+///   Cisco `Cisco-AVPair` VSAs)
+/// - `Accounting-Request` (Code 4) -> structured JSONL, RFC 5424 Syslog, SQLite, and live SSE
+/// - `Status-Server` (Code 12, RFC 5997) health probes
+namespace acs
+
+priv const EAP_STATE_DEFAULT_TTL_SECS: i64 = 120
+priv const EAP_STATE_DEFAULT_MAX_ENTRIES: u64 = 4096
+
+/// Role of the RADIUS listener receiving a request.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum RadiusPortRole {
+    Auth,
+    Acct,
+    RadSec,
+}
+
+pub fn RadiusPortRole.service_label(role: RadiusPortRole) -> str {
+    match role {
+        .Auth | .Acct => "radius",
+        .RadSec => "radsec",
+    }
+}
+
+/// One pending EAP-MD5 challenge tracked in [[EapStateStore]].
+pub struct EapChallengeEntry {
+    pub state_token: [u8; 16],
+    pub username: str,
+    pub challenge: [u8; 16],
+    pub eap_id: u8,
+    pub client_ip: std.sys.IpAddr,
+    pub expires_unix: i64,
+}
+
+/// Bounded in-memory TTL store for multi-round RADIUS EAP-MD5 `State` (Attribute 24) challenges.
+pub struct EapStateStore {
+    priv entries: Vec<EapChallengeEntry>,
+    priv max_entries: u64,
+    priv ttl_secs: i64,
+}
+
+pub fn EapStateStore.new() -> EapStateStore {
+    EapStateStore {
+        entries: [],
+        max_entries: EAP_STATE_DEFAULT_MAX_ENTRIES,
+        ttl_secs: EAP_STATE_DEFAULT_TTL_SECS,
+    }
+}
+
+pub fn EapStateStore.with_limits(max_entries: u64, ttl_secs: i64) -> EapStateStore {
+    let cap: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
+    let ttl: i64 = if ttl_secs <= 0i64 { 1i64 } else { ttl_secs }
+    EapStateStore { entries: [], max_entries: cap, ttl_secs: ttl }
+}
+
+pub fn EapStateStore.len(store: EapStateStore) -> u64 {
+    store.entries.len()
+}
+
+priv fn wipe_eap_entry(mut e: EapChallengeEntry) {
+    std.crypto.Wipe.wipe_in_place(mut e.state_token)
+    std.crypto.Wipe.wipe_in_place(mut e.challenge)
+}
+
+pub fn EapStateStore.evict_expired(mut store: EapStateStore, now_unix: i64) {
+    let kept: Vec<EapChallengeEntry> = []
+    for i in 0..store.entries.len() {
+        if now_unix < store.entries[i].expires_unix {
+            kept.push(EapChallengeEntry {
+                state_token: store.entries[i].state_token,
+                username: store.entries[i].username.clone(),
+                challenge: store.entries[i].challenge,
+                eap_id: store.entries[i].eap_id,
+                client_ip: store.entries[i].client_ip,
+                expires_unix: store.entries[i].expires_unix,
+            })
+        } else {
+            let dead: EapChallengeEntry = EapChallengeEntry {
+                state_token: store.entries[i].state_token,
+                username: "",
+                challenge: store.entries[i].challenge,
+                eap_id: 0u8,
+                client_ip: store.entries[i].client_ip,
+                expires_unix: 0i64,
+            }
+            wipe_eap_entry(mut dead)
+        }
+    }
+    store.entries = move kept
+}
+
+pub fn EapStateStore.clear(mut store: EapStateStore) {
+    for i in 0..store.entries.len() {
+        std.crypto.Wipe.wipe_in_place(mut store.entries[i].state_token)
+        std.crypto.Wipe.wipe_in_place(mut store.entries[i].challenge)
+    }
+    store.entries.clear()
+}
+
+pub fn EapStateStore.issue(
+    mut store: EapStateStore,
+    username: str,
+    challenge: [u8; 16],
+    eap_id: u8,
+    client_ip: std.sys.IpAddr,
+    state_token: [u8; 16],
+    now_unix: i64,
+) {
+    store.evict_expired(now_unix)
+    if store.entries.len() >= store.max_entries {
+        match try store.entries.remove(0u64) {
+            .Ok(old) => wipe_eap_entry(mut old),
+            .Err(_) => (),
+        }
+    }
+    store.entries.push(EapChallengeEntry {
+        state_token,
+        username: username.clone(),
+        challenge,
+        eap_id,
+        client_ip: canonicalize_ip(client_ip),
+        expires_unix: now_unix + store.ttl_secs,
+    })
+}
+
+/// Looks up and consumes (one-time use) a matching `State` token for `(client_ip, eap_id)` at `now_unix`.
+pub fn EapStateStore.consume(
+    mut store: EapStateStore,
+    state_token: [u8],
+    client_ip: std.sys.IpAddr,
+    eap_id: u8,
+    now_unix: i64,
+) -> Option<EapChallengeEntry> {
+    store.evict_expired(now_unix)
+    if state_token.len() != 16u64 { return .None }
+    let canon_ip: std.sys.IpAddr = canonicalize_ip(client_ip)
+    let matched_idx: Option<u64> = .None
+    for i in 0..store.entries.len() {
+        if std.crypto.ct_eq(store.entries[i].state_token, state_token) {
+            matched_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = matched_idx else { return .None }
+    let entry: EapChallengeEntry = match try store.entries.remove(idx) {
+        .Ok(e) => e,
+        .Err(_) => return .None,
+    }
+    if now_unix >= entry.expires_unix || entry.client_ip != canon_ip || entry.eap_id != eap_id {
+        wipe_eap_entry(mut entry)
+        return .None
+    }
+    .Some(entry)
+}
+
+/// Result of processing one incoming RADIUS datagram or RadSec frame.
+pub struct RadiusStep {
+    pub reply_wire: Option<Vec<u8>> = .None,
+    pub auth_failed: bool = false,
+    pub access_requests: u64 = 0,
+    pub access_accepts: u64 = 0,
+    pub access_rejects: u64 = 0,
+    pub access_challenges: u64 = 0,
+    pub accounting_requests: u64 = 0,
+    pub status_server_requests: u64 = 0,
+    pub invalid_authenticators: u64 = 0,
+}
+
+priv struct RadiusAccessEnv {
+    peer_ip: std.sys.IpAddr,
+    peer_ip_text: str,
+    svc_label: str,
+    now_unix: i64,
+    ctx: PolicyContext,
+    audit_port: str,
+    audit_rem: str,
+}
+
+priv struct RadiusAuthenAudit {
+    user: str,
+    action: str,
+    status: str,
+    detail: str,
+}
+
+@overflow(wrap)
+priv fn next_eap_id(id: u8) -> u8 {
+    id + 1u8
+}
+
+priv fn attr_text_opt(pkt: net.radius.Packet, kind: u8) -> Option<str> {
+    let .Some(a) = pkt.find_attr(kind) else { return .None }
+    match try std.text.from_utf8_slice(a.value.view_of()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn attr_u32_opt(pkt: net.radius.Packet, kind: u8) -> Option<u32> {
+    let .Some(a) = pkt.find_attr(kind) else { return .None }
+    match try a.as_u32() {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn extract_radius_port_label(pkt: net.radius.Packet) -> str {
+    if attr_text_opt(pkt, net.radius.ATTR_NAS_PORT_ID) is .Some(pid) && !pid.is_empty() {
+        return pid
+    }
+    if attr_u32_opt(pkt, net.radius.ATTR_NAS_PORT) is .Some(p) {
+        return std.text.show(p)
+    }
+    ""
+}
+
+priv fn extract_radius_nas_label(pkt: net.radius.Packet) -> str {
+    if pkt.find_attr(net.radius.ATTR_NAS_IP_ADDRESS) is .Some(a4) {
+        if (try a4.as_ipv4()) is .Ok(ip4) {
+            return ip4.text()
+        }
+    }
+    if pkt.find_attr(net.radius.ATTR_NAS_IPV6_ADDRESS) is .Some(a6) {
+        if (try a6.as_ipv6()) is .Ok(ip6) {
+            return ip6.text()
+        }
+    }
+    attr_text_opt(pkt, net.radius.ATTR_NAS_IDENTIFIER) ?? ""
+}
+
+priv fn echo_proxy_states(req: net.radius.Packet, mut reply: net.radius.Packet) {
+    let states: Vec<Vec<u8>> = req.proxy_states()
+    for i in 0..states.len() {
+        reply.add(net.radius.Attribute.bytes(net.radius.ATTR_PROXY_STATE, states[i].view_of()))
+    }
+}
+
+/// Populates RBAC RADIUS reply attributes (`Class`, `Filter-Id`, `Service-Type`,
+/// `Session-Timeout`, and Cisco `Cisco-AVPair` VSAs) onto `reply` from `identity`'s effective groups.
+pub fn populate_radius_reply_attrs(
+    config: Config,
+    identity: AuthIdentity,
+    mut reply: net.radius.Packet,
+) {
+    let group_idxs: Vec<u64> = resolve_effective_groups(config, identity.groups.view_of())
+    if group_idxs.is_empty() { return }
+
+    // Primary matched policy group name in Class (Type 25).
+    reply.add(net.radius.Attribute.text(
+        net.radius.ATTR_CLASS,
+        config.groups[group_idxs[0]].name,
+    ))
+
+    let filter_id_opt: Option<str> = .None
+    let service_type_opt: Option<u32> = .None
+    let session_timeout_opt: Option<u32> = .None
+    let avpairs: Vec<str> = []
+
+    for i in 0..group_idxs.len() {
+        let g: PolicyGroup = config.groups[group_idxs[i]]
+        if filter_id_opt is .None {
+            if g.radius_filter_id is .Some(fid) && !fid.is_empty() {
+                filter_id_opt = .Some(fid.clone())
+            }
+        }
+        if service_type_opt is .None {
+            if g.radius_service_type is .Some(st) {
+                service_type_opt = .Some(st)
+            }
+        }
+        if session_timeout_opt is .None {
+            if g.radius_session_timeout is .Some(sto) {
+                session_timeout_opt = .Some(sto)
+            }
+        }
+        for j in 0..g.radius_avpairs.len() {
+            let av: str = g.radius_avpairs[j]
+            if !vec_contains_str(avpairs.view_of(), av) {
+                avpairs.push(av.clone())
+            }
+        }
+    }
+
+    if filter_id_opt is .Some(fid) {
+        reply.add(net.radius.Attribute.text(net.radius.ATTR_FILTER_ID, fid))
+    }
+    if service_type_opt is .Some(st) {
+        reply.add(net.radius.Attribute.u32(net.radius.ATTR_SERVICE_TYPE, st))
+    }
+    if session_timeout_opt is .Some(sto) {
+        reply.add(net.radius.Attribute.u32(net.radius.ATTR_SESSION_TIMEOUT, sto))
+    }
+    for i in 0..avpairs.len() {
+        if (try net.radius.Attribute.vsa(net.radius.VENDOR_CISCO, 1u8, avpairs[i])) is .Ok(vsa) {
+            reply.add(move vsa)
+        }
+    }
+}
+
+priv fn strip_mschap_domain(username: str) -> str {
+    let b: [u8] = username
+    for i in 0..b.len() {
+        if b[i] == 0x5cu8 {
+            return username[(i + 1u64)..b.len()].clone()
+        }
+    }
+    username.clone()
+}
+
+priv fn find_clear_local_user(config: Config, username: str) -> Result<(LocalUser, str), str> {
+    if username.is_empty() { return .Err("empty username") }
+    let uidx_opt: Option<u64> = match find_local_user(config, username) {
+        .Some(idx) => .Some(idx),
+        .None => {
+            let stripped: str = strip_mschap_domain(username)
+            if stripped != username { find_local_user(config, stripped) } else { .None }
+        },
+    }
+    let .Some(uidx) = uidx_opt else {
+        return .Err("unknown user")
+    }
+    let u: LocalUser = config.users[uidx]
+    let .Clear { value: pw } = u.password else {
+        return .Err("challenge-response requires a local clear: password")
+    }
+    .Ok((u.clone(), pw.clone()))
+}
+
+priv fn effective_radius_reject_msg(client: NasClient, config: Config, msg: str) -> str {
+    if !msg.is_empty() { return msg.clone() }
+    if !client.reject_banner.is_empty() { return client.reject_banner.clone() }
+    config.reject_banner.clone()
+}
+
+priv fn build_reject_packet(
+    req: net.radius.Packet,
+    client: NasClient,
+    config: Config,
+    msg: str,
+) -> net.radius.Packet {
+    let reply: net.radius.Packet = net.radius.Packet {
+        code: .AccessReject,
+        id: req.id,
+    }
+    let banner: str = effective_radius_reject_msg(client, config, msg)
+    if !banner.is_empty() {
+        reply.add(net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, banner))
+    }
+    reply
+}
+
+priv fn build_eap_failure_reject(
+    req: net.radius.Packet,
+    eap_id: u8,
+    client: NasClient,
+    config: Config,
+    msg: str,
+) -> net.radius.Packet {
+    let reply: net.radius.Packet = build_reject_packet(req, client, config, msg)
+    if (try net.radius.encode_eap(net.radius.EapPacket { code: .Failure, id: eap_id })) is .Ok(eap_wire) {
+        reply.add_eap_message(eap_wire.view_of())
+    }
+    reply
+}
+
+priv fn record_radius_authen(
+    config: Config,
+    client: NasClient,
+    env: RadiusAccessEnv,
+    entry: RadiusAuthenAudit,
+) needs { AuditSink } {
+    AuditSink.record(config.accounting, AuditEvent {
+        timestamp_unix: env.now_unix,
+        kind: .Authen,
+        client_name: client.name.clone(),
+        client_ip: env.peer_ip_text.clone(),
+        user: entry.user.clone(),
+        port: env.audit_port.clone(),
+        rem_addr: env.audit_rem.clone(),
+        service: env.svc_label.clone(),
+        action: entry.action.clone(),
+        status: entry.status.clone(),
+        detail: entry.detail.clone(),
+    })
+}
+
+priv fn random_mppe_salts() -> (u16, u16) needs { std.sys.Random } fails { net.radius.Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() < 4u64 { fail .BadEncryptedAttr }
+    let s1: u16 = ((raw[0].to_u16() << 8u16) | raw[1].to_u16()) | 0x8000u16
+    let r2: u16 = ((raw[2].to_u16() << 8u16) | raw[3].to_u16()) | 0x8000u16
+    let s2: u16 = if r2 == s1 { (s1 ^ 0x0001u16) | 0x8000u16 } else { r2 }
+    (s1, s2)
+}
+
+priv fn handle_radius_eap(
+    req: net.radius.Packet,
+    eap_bytes: [u8],
+    client: NasClient,
+    config: Config,
+    env: RadiusAccessEnv,
+    mut cache: GroupCache,
+    mut eap_store: EapStateStore,
+    mut step: RadiusStep,
+) -> net.radius.Packet needs { std.sys.Random, AuditSink } {
+    let outer_user: str = attr_text_opt(req, net.radius.ATTR_USER_NAME) ?? ""
+    let eap: net.radius.EapPacket = match try net.radius.decode_eap(eap_bytes) {
+        .Ok(p) => p,
+        .Err(_) => {
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: outer_user, action: "eap", status: "fail", detail: "malformed EAP-Message",
+            })
+            let fallback_id: u8 = if eap_bytes.len() >= 2u64 { eap_bytes[1] } else { 0u8 }
+            return build_eap_failure_reject(req, fallback_id, client, config, "")
+        },
+    }
+
+    if !(eap.code is .Response) {
+        step.auth_failed = true
+        step.access_rejects += 1u64
+        record_radius_authen(config, client, env, RadiusAuthenAudit {
+            user: outer_user, action: "eap", status: "fail", detail: "expected EAP-Response",
+        })
+        return build_eap_failure_reject(req, eap.id, client, config, "")
+    }
+
+    match eap.method {
+        .Some(.Identity) => {
+            let eap_id_user: str = match try std.text.from_utf8_slice(eap.data.view_of()) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+            let eff_user: str = if !eap_id_user.is_empty() { eap_id_user } else { outer_user }
+            if eff_user.is_empty() {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: "", action: "eap-md5", status: "fail", detail: "empty EAP-Identity",
+                })
+                return build_eap_failure_reject(req, eap.id, client, config, "")
+            }
+            let challenge: [u8; 16] = match try net.radius.random_authenticator() {
+                .Ok(c) => c,
+                .Err(_) => {
+                    step.access_rejects += 1u64
+                    return build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+            let state_tok: [u8; 16] = match try net.radius.random_authenticator() {
+                .Ok(s) => s,
+                .Err(_) => {
+                    step.access_rejects += 1u64
+                    return build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+            let chal_id: u8 = next_eap_id(eap.id)
+            let chal_eap: net.radius.EapPacket = match try net.radius.eap_md5_challenge(chal_id, challenge, b"blood-acs") {
+                .Ok(p) => p,
+                .Err(_) => {
+                    step.access_rejects += 1u64
+                    return build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+            let chal_wire: Vec<u8> = match try net.radius.encode_eap(chal_eap) {
+                .Ok(w) => w,
+                .Err(_) => {
+                    step.access_rejects += 1u64
+                    return build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+            eap_store.issue(eff_user, challenge, chal_id, env.peer_ip, state_tok, env.now_unix)
+            step.access_challenges += 1u64
+            let reply: net.radius.Packet = net.radius.Packet {
+                code: .AccessChallenge,
+                id: req.id,
+            }
+            reply.add_eap_message(chal_wire.view_of())
+            reply.add(net.radius.Attribute.bytes(net.radius.ATTR_STATE, state_tok))
+            reply
+        },
+        .Some(.Md5Challenge) => {
+            let .Some(state_attr) = req.find_attr(net.radius.ATTR_STATE) else {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: outer_user, action: "eap-md5", status: "fail", detail: "missing RADIUS State on EAP-MD5 response",
+                })
+                return build_eap_failure_reject(req, eap.id, client, config, "")
+            }
+            let .Some(entry) = eap_store.consume(state_attr.value.view_of(), env.peer_ip, eap.id, env.now_unix) else {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: outer_user, action: "eap-md5", status: "fail", detail: "invalid or expired EAP State",
+                })
+                return build_eap_failure_reject(req, eap.id, client, config, "")
+            }
+            let entry_user: str = entry.username.clone()
+            let entry_challenge: [u8; 16] = entry.challenge
+            wipe_eap_entry(mut entry)
+
+            if !outer_user.is_empty() && outer_user != entry_user {
+                std.crypto.Wipe.wipe_in_place(mut entry_challenge)
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: outer_user, action: "eap-md5", status: "fail", detail: "User-Name mismatch across EAP rounds",
+                })
+                return build_eap_failure_reject(req, eap.id, client, config, "")
+            }
+
+            let (user_rec, clear_pw): (LocalUser, str) = match find_clear_local_user(config, entry_user) {
+                .Ok(pair) => pair,
+                .Err(reason) => {
+                    std.crypto.Wipe.wipe_in_place(mut entry_challenge)
+                    step.auth_failed = true
+                    step.access_rejects += 1u64
+                    record_radius_authen(config, client, env, RadiusAuthenAudit {
+                        user: entry_user, action: "eap-md5", status: "fail", detail: reason,
+                    })
+                    return build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+
+            let ok: bool = net.radius.eap_md5_verify(eap, clear_pw, entry_challenge)
+            std.crypto.Wipe.wipe_in_place(mut entry_challenge)
+            if !ok {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: entry_user, action: "eap-md5", status: "fail", detail: "EAP-MD5 digest mismatch",
+                })
+                return build_eap_failure_reject(req, eap.id, client, config, "")
+            }
+
+            match finalize_identity_check(config, local_user_to_identity(user_rec), env.ctx, mut cache) {
+                .Pass { identity, .. } => {
+                    step.access_accepts += 1u64
+                    record_radius_authen(config, client, env, RadiusAuthenAudit {
+                        user: entry_user, action: "eap-md5", status: "pass", detail: "backend=${identity.backend}",
+                    })
+                    let reply: net.radius.Packet = net.radius.Packet {
+                        code: .AccessAccept,
+                        id: req.id,
+                    }
+                    if (try net.radius.encode_eap(net.radius.EapPacket { code: .Success, id: eap.id })) is .Ok(succ_wire) {
+                        reply.add_eap_message(succ_wire.view_of())
+                    }
+                    populate_radius_reply_attrs(config, identity, mut reply)
+                    reply
+                },
+                .Fail { reason, message } => {
+                    step.auth_failed = true
+                    step.access_rejects += 1u64
+                    record_radius_authen(config, client, env, RadiusAuthenAudit {
+                        user: entry_user, action: "eap-md5", status: "fail", detail: reason,
+                    })
+                    build_eap_failure_reject(req, eap.id, client, config, message)
+                },
+                .Error { detail } => {
+                    step.access_rejects += 1u64
+                    record_radius_authen(config, client, env, RadiusAuthenAudit {
+                        user: entry_user, action: "eap-md5", status: "error", detail,
+                    })
+                    build_eap_failure_reject(req, eap.id, client, config, "")
+                },
+            }
+        },
+        _ => {
+            if req.find_attr(net.radius.ATTR_STATE) is .Some(st) {
+                let _ = eap_store.consume(st.value.view_of(), env.peer_ip, eap.id, env.now_unix)
+            }
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: outer_user, action: "eap", status: "fail", detail: "unsupported EAP method",
+            })
+            build_eap_failure_reject(req, eap.id, client, config, "")
+        },
+    }
+}
+
+priv fn handle_radius_mschap2(
+    req: net.radius.Packet,
+    resp_vsa: net.radius.Vsa,
+    secret_bytes: [u8],
+    client: NasClient,
+    config: Config,
+    env: RadiusAccessEnv,
+    mut cache: GroupCache,
+    mut step: RadiusStep,
+) -> net.radius.Packet needs { std.sys.Random, AuditSink } {
+    let username: str = attr_text_opt(req, net.radius.ATTR_USER_NAME) ?? ""
+    let .Some(chal_vsa) = req.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_CHAP_CHALLENGE) else {
+        step.auth_failed = true
+        step.access_rejects += 1u64
+        record_radius_authen(config, client, env, RadiusAuthenAudit {
+            user: username, action: "mschapv2", status: "fail", detail: "missing MS-CHAP-Challenge VSA",
+        })
+        return build_reject_packet(req, client, config, "")
+    }
+    if chal_vsa.value.len() != 16u64 {
+        step.auth_failed = true
+        step.access_rejects += 1u64
+        record_radius_authen(config, client, env, RadiusAuthenAudit {
+            user: username, action: "mschapv2", status: "fail", detail: "MS-CHAP-Challenge must be 16 bytes",
+        })
+        return build_reject_packet(req, client, config, "")
+    }
+    let ms_resp: net.radius.Mschap2Response = match try net.radius.Mschap2Response.from_bytes(resp_vsa.value.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "mschapv2", status: "fail", detail: "malformed MS-CHAP2-Response VSA",
+            })
+            return build_reject_packet(req, client, config, "")
+        },
+    }
+    let (user_rec, clear_pw): (LocalUser, str) = match find_clear_local_user(config, username) {
+        .Ok(pair) => pair,
+        .Err(reason) => {
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "mschapv2", status: "fail", detail: reason,
+            })
+            return build_reject_packet(req, client, config, "")
+        },
+    }
+
+    let auth_challenge: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { auth_challenge[i] = chal_vsa.value[i] }
+    let ms_user: str = strip_mschap_domain(username)
+    let nt_hash: [u8; 16] = net.radius.nt_password_hash(clear_pw)
+    let .Some(auth_resp_20) = net.radius.mschap2_verify(
+        auth_challenge,
+        ms_resp.peer_challenge,
+        ms_user,
+        nt_hash,
+        ms_resp.nt_response,
+    ) else {
+        std.crypto.Wipe.wipe_in_place(mut nt_hash)
+        step.auth_failed = true
+        step.access_rejects += 1u64
+        record_radius_authen(config, client, env, RadiusAuthenAudit {
+            user: username, action: "mschapv2", status: "fail", detail: "MS-CHAPv2 NT-Response mismatch",
+        })
+        return build_reject_packet(req, client, config, "")
+    }
+
+    match finalize_identity_check(config, local_user_to_identity(user_rec), env.ctx, mut cache) {
+        .Pass { identity, .. } => {
+            let mppe_res: Result<Vec<net.radius.Attribute>, net.radius.Error> = try {
+                let succ_vsa: net.radius.Attribute = net.radius.mschap2_success_vsa(ms_resp.ident, auth_resp_20)?
+                let nt_hash_hash: [u8; 16] = net.radius.nt_password_hash_hash(nt_hash)
+                let master_key: [u8; 16] = net.radius.mppe_get_master_key(nt_hash_hash, ms_resp.nt_response)
+                std.crypto.Wipe.wipe_in_place(mut nt_hash_hash)
+                let send_key: Vec<u8> = net.radius.mppe_get_asymmetric_start_key(master_key, 16u64, .ServerSend)?
+                let recv_key: Vec<u8> = net.radius.mppe_get_asymmetric_start_key(master_key, 16u64, .ServerRecv)?
+                std.crypto.Wipe.wipe_in_place(mut master_key)
+                let (salt_send, salt_recv): (u16, u16) = random_mppe_salts()?
+                let enc_send: Vec<u8> = net.radius.mppe_key_encrypt(
+                    send_key.view_of(), secret_bytes, req.authenticator, salt_send,
+                )?
+                let enc_recv: Vec<u8> = net.radius.mppe_key_encrypt(
+                    recv_key.view_of(), secret_bytes, req.authenticator, salt_recv,
+                )?
+                std.crypto.Wipe.wipe_in_place(mut send_key)
+                std.crypto.Wipe.wipe_in_place(mut recv_key)
+
+                let pol_bytes: [u8; 4] = [0u8, 0u8, 0u8, 1u8]
+                let typ_bytes: [u8; 4] = [0u8, 0u8, 0u8, 6u8]
+                let pol_vsa: net.radius.Attribute = net.radius.Attribute.vsa(
+                    net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_ENCRYPTION_POLICY, pol_bytes,
+                )?
+                let typ_vsa: net.radius.Attribute = net.radius.Attribute.vsa(
+                    net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_ENCRYPTION_TYPES, typ_bytes,
+                )?
+                let send_vsa: net.radius.Attribute = net.radius.Attribute.vsa(
+                    net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_SEND_KEY, enc_send.view_of(),
+                )?
+                let recv_vsa: net.radius.Attribute = net.radius.Attribute.vsa(
+                    net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_RECV_KEY, enc_recv.view_of(),
+                )?
+                [move succ_vsa, move pol_vsa, move typ_vsa, move send_vsa, move recv_vsa]
+            }
+            std.crypto.Wipe.wipe_in_place(mut nt_hash)
+            let mppe_attrs: Vec<net.radius.Attribute> = match mppe_res {
+                .Ok(v) => move v,
+                .Err(e) => {
+                    step.access_rejects += 1u64
+                    record_radius_authen(config, client, env, RadiusAuthenAudit {
+                        user: username, action: "mschapv2", status: "error", detail: std.text.show(e),
+                    })
+                    return build_reject_packet(req, client, config, "")
+                },
+            }
+
+            step.access_accepts += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "mschapv2", status: "pass", detail: "backend=${identity.backend}",
+            })
+            let reply: net.radius.Packet = net.radius.Packet {
+                code: .AccessAccept,
+                id: req.id,
+            }
+            for ma in move mppe_attrs {
+                reply.add(move ma)
+            }
+            populate_radius_reply_attrs(config, identity, mut reply)
+            reply
+        },
+        .Fail { reason, message } => {
+            std.crypto.Wipe.wipe_in_place(mut nt_hash)
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "mschapv2", status: "fail", detail: reason,
+            })
+            build_reject_packet(req, client, config, message)
+        },
+        .Error { detail } => {
+            std.crypto.Wipe.wipe_in_place(mut nt_hash)
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "mschapv2", status: "error", detail,
+            })
+            build_reject_packet(req, client, config, "")
+        },
+    }
+}
+
+priv fn handle_radius_access_request(
+    req: net.radius.Packet,
+    secret_bytes: [u8],
+    client: NasClient,
+    peer_ip: std.sys.IpAddr,
+    role: RadiusPortRole,
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+    mut eap_store: EapStateStore,
+    mut step: RadiusStep,
+) -> net.radius.Packet needs { std.sys.Random, Directory, AuditSink } {
+    step.access_requests += 1u64
+    let peer_ip_text: str = peer_ip.text()
+    let svc_label: str = role.service_label()
+    let audit_port: str = extract_radius_port_label(req)
+    let calling_station: str = attr_text_opt(req, net.radius.ATTR_CALLING_STATION_ID) ?? ""
+    // Populate PolicyContext.rem_addr only when Calling-Station-Id is an IP literal so MAC addresses
+    // do not falsely fail IP source_cidrs checks when NAS IP is permitted.
+    let policy_rem: str = if !calling_station.is_empty() && (try std.sys.IpAddr.parse_bytes(calling_station)).is_ok() {
+        calling_station.clone()
+    } else {
+        ""
+    }
+    let ctx: PolicyContext = PolicyContext {
+        client_name: client.name.clone(),
+        client_ip: peer_ip_text.clone(),
+        rem_addr: policy_rem,
+        now_unix,
+    }
+    let env: RadiusAccessEnv = RadiusAccessEnv {
+        peer_ip,
+        peer_ip_text,
+        svc_label,
+        now_unix,
+        ctx,
+        audit_port,
+        audit_rem: calling_station,
+    }
+
+    // 1. EAP (Attribute 79 EAP-Message).
+    if req.eap_message() is .Some(eap_bytes) {
+        return handle_radius_eap(
+            req, eap_bytes.view_of(), client, config, env, mut cache, mut eap_store, mut step,
+        )
+    }
+
+    // 2. MS-CHAPv2 (Vendor 311 Microsoft MS-CHAP2-Response).
+    if req.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_CHAP2_RESPONSE) is .Some(resp_vsa) {
+        return handle_radius_mschap2(
+            req, resp_vsa, secret_bytes, client, config, env, mut cache, mut step,
+        )
+    }
+
+    let username: str = attr_text_opt(req, net.radius.ATTR_USER_NAME) ?? ""
+
+    // 3. CHAP (Attribute 3 CHAP-Password + CHAP-Challenge or Request Authenticator).
+    if req.find_attr(net.radius.ATTR_CHAP_PASSWORD) is .Some(_) {
+        let (user_rec, clear_pw): (LocalUser, str) = match find_clear_local_user(config, username) {
+            .Ok(pair) => pair,
+            .Err(reason) => {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "chap", status: "fail", detail: reason,
+                })
+                return build_reject_packet(req, client, config, "")
+            },
+        }
+        if !net.radius.chap_verify_packet(req, clear_pw) {
+            step.auth_failed = true
+            step.access_rejects += 1u64
+            record_radius_authen(config, client, env, RadiusAuthenAudit {
+                user: username, action: "chap", status: "fail", detail: "CHAP MD5 verification failed",
+            })
+            return build_reject_packet(req, client, config, "")
+        }
+        return match finalize_identity_check(config, local_user_to_identity(user_rec), env.ctx, mut cache) {
+            .Pass { identity, .. } => {
+                step.access_accepts += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "chap", status: "pass", detail: "backend=${identity.backend}",
+                })
+                let reply: net.radius.Packet = net.radius.Packet { code: .AccessAccept, id: req.id }
+                populate_radius_reply_attrs(config, identity, mut reply)
+                reply
+            },
+            .Fail { reason, message } => {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "chap", status: "fail", detail: reason,
+                })
+                build_reject_packet(req, client, config, message)
+            },
+            .Error { detail } => {
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "chap", status: "error", detail,
+                })
+                build_reject_packet(req, client, config, "")
+            },
+        }
+    }
+
+    // 4. PAP (Attribute 2 User-Password -> local Argon2id/PBKDF2/SHA-256/clear or LDAPv3/AD bind).
+    if req.find_attr(net.radius.ATTR_USER_PASSWORD) is .Some(pw_attr) {
+        let revealed: Vec<u8> = match try net.radius.pap_reveal_password(
+            pw_attr.value.view_of(), secret_bytes, req.authenticator,
+        ) {
+            .Ok(v) => v,
+            .Err(_) => {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "pap", status: "fail", detail: "malformed PAP User-Password",
+                })
+                return build_reject_packet(req, client, config, "")
+            },
+        }
+        let pw_res = try std.text.from_utf8_slice(revealed.view_of())
+        std.crypto.Wipe.wipe_in_place(mut revealed)
+        let pw_str: str = match pw_res {
+            .Ok(s) => s,
+            .Err(_) => {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "pap", status: "fail", detail: "non-UTF-8 PAP password",
+                })
+                return build_reject_packet(req, client, config, "")
+            },
+        }
+        return match authenticate_password(config, username, pw_str, env.ctx, mut cache) {
+            .Pass { identity, message } => {
+                step.access_accepts += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username.clone(), action: "pap", status: "pass", detail: "backend=${identity.backend}",
+                })
+                let reply: net.radius.Packet = net.radius.Packet { code: .AccessAccept, id: req.id }
+                if !message.is_empty() {
+                    reply.add(net.radius.Attribute.text(net.radius.ATTR_REPLY_MESSAGE, message))
+                }
+                populate_radius_reply_attrs(config, identity, mut reply)
+                reply
+            },
+            .Fail { reason, message } => {
+                step.auth_failed = true
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "pap", status: "fail", detail: reason,
+                })
+                build_reject_packet(req, client, config, message)
+            },
+            .Error { detail } => {
+                step.access_rejects += 1u64
+                record_radius_authen(config, client, env, RadiusAuthenAudit {
+                    user: username, action: "pap", status: "error", detail,
+                })
+                build_reject_packet(req, client, config, "")
+            },
+        }
+    }
+
+    step.auth_failed = true
+    step.access_rejects += 1u64
+    record_radius_authen(config, client, env, RadiusAuthenAudit {
+        user: username,
+        action: "access-request",
+        status: "fail",
+        detail: "no supported credential attribute in Access-Request",
+    })
+    build_reject_packet(req, client, config, "")
+}
+
+priv fn acct_status_type_label(status_type: Option<u32>) -> str {
+    match status_type {
+        .Some(1u32) => "start",
+        .Some(2u32) => "stop",
+        .Some(3u32) => "interim-update",
+        .Some(7u32) => "accounting-on",
+        .Some(8u32) => "accounting-off",
+        .Some(other) => "status-${other}",
+        .None => "accounting",
+    }
+}
+
+priv fn handle_radius_accounting_request(
+    req: net.radius.Packet,
+    client: NasClient,
+    peer_ip: std.sys.IpAddr,
+    role: RadiusPortRole,
+    config: Config,
+    now_unix: i64,
+    mut step: RadiusStep,
+) -> net.radius.Packet needs { AuditSink } {
+    step.accounting_requests += 1u64
+    let status_type: Option<u32> = attr_u32_opt(req, net.radius.ATTR_ACCT_STATUS_TYPE)
+    let action: str = acct_status_type_label(status_type)
+    let username: str = attr_text_opt(req, net.radius.ATTR_USER_NAME) ?? ""
+    let session_id: str = attr_text_opt(req, net.radius.ATTR_ACCT_SESSION_ID) ?? ""
+    let nas_label: str = extract_radius_nas_label(req)
+    let calling_station: str = attr_text_opt(req, net.radius.ATTR_CALLING_STATION_ID) ?? ""
+    let port_label: str = extract_radius_port_label(req)
+    let in_octets: Option<u32> = attr_u32_opt(req, net.radius.ATTR_ACCT_INPUT_OCTETS)
+    let out_octets: Option<u32> = attr_u32_opt(req, net.radius.ATTR_ACCT_OUTPUT_OCTETS)
+    let sess_time: Option<u32> = attr_u32_opt(req, net.radius.ATTR_ACCT_SESSION_TIME)
+
+    let args: Vec<str> = []
+    args.push("acct_status_type=${action}")
+    if !session_id.is_empty() {
+        args.push("acct_session_id=${session_id}")
+    }
+    if !nas_label.is_empty() {
+        args.push("nas=${nas_label}")
+    }
+    if !calling_station.is_empty() {
+        args.push("calling_station_id=${calling_station}")
+    }
+    if in_octets is .Some(v) {
+        args.push("acct_input_octets=${v}")
+    }
+    if out_octets is .Some(v) {
+        args.push("acct_output_octets=${v}")
+    }
+    if sess_time is .Some(v) {
+        args.push("acct_session_time=${v}")
+    }
+    if attr_text_opt(req, net.radius.ATTR_CLASS) is .Some(cls) && !cls.is_empty() {
+        args.push("class=${cls}")
+    }
+
+    let detail: str = if !session_id.is_empty() && !nas_label.is_empty() {
+        "session_id=${session_id} nas=${nas_label}"
+    } else if !session_id.is_empty() {
+        "session_id=${session_id}"
+    } else {
+        nas_label
+    }
+
+    AuditSink.record(config.accounting, AuditEvent {
+        timestamp_unix: now_unix,
+        kind: .Acct,
+        client_name: client.name.clone(),
+        client_ip: peer_ip.text(),
+        user: username,
+        port: port_label,
+        rem_addr: calling_station,
+        service: role.service_label(),
+        action,
+        status: "success",
+        detail,
+        args,
+    })
+
+    net.radius.Packet {
+        code: .AccountingResponse,
+        id: req.id,
+    }
+}
+
+/// Processes one incoming RADIUS datagram or RadSec frame from `peer_ip` on `role`.
+pub fn process_radius_packet(
+    raw: [u8],
+    peer_ip: std.sys.IpAddr,
+    role: RadiusPortRole,
+    config: Config,
+    now_unix: i64,
+    mut cache: GroupCache,
+    mut eap_store: EapStateStore,
+) -> RadiusStep needs { std.sys.Random, Directory, AuditSink } {
+    let step: RadiusStep = RadiusStep {}
+    if raw.len() < net.radius.HEADER_LEN {
+        return step
+    }
+    let canon_ip: std.sys.IpAddr = canonicalize_ip(peer_ip)
+    let .Some(cidx) = match_client_for_ip(config.clients.view_of(), canon_ip) else {
+        AuditSink.record(config.accounting, AuditEvent {
+            timestamp_unix: now_unix,
+            kind: .System,
+            client_ip: canon_ip.text(),
+            service: role.service_label(),
+            action: "radius_connect",
+            status: "deny",
+            detail: "unconfigured NAS client IP",
+        })
+        return step
+    }
+
+    let client: NasClient = config.clients[cidx]
+    let is_radsec: bool = role is .RadSec
+    let secret_str: str = client.effective_radius_secret(is_radsec)
+    if secret_str.is_empty() {
+        step.invalid_authenticators += 1u64
+        return step
+    }
+    let secret_bytes: [u8] = secret_str
+    let max_pkt_len: u64 = if is_radsec {
+        net.radius.MAX_TCP_PACKET_LEN
+    } else {
+        net.radius.MAX_PACKET_LEN
+    }
+
+    let peek_code: net.radius.Code = net.radius.Code.from_u8(raw[0])
+    let require_ma: bool = if peek_code is .AccountingRequest {
+        false
+    } else {
+        config.radius.require_message_authenticator
+    }
+    let decode_policy: net.radius.DecodePolicy = net.radius.DecodePolicy {
+        require_message_authenticator: require_ma,
+        require_ma_first: false,
+        reject_proxy_state_without_ma: true,
+        require_ma_for_eap: true,
+        require_ma_for_status_server: true,
+        max_packet_len: max_pkt_len,
+    }
+
+    let req: net.radius.Packet = match try net.radius.decode_request_with(raw, secret_bytes, decode_policy) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e is .BadAuthenticator
+                | .BadMessageAuthenticator
+                | .MissingMessageAuthenticator
+                | .DuplicateMessageAuthenticator
+                | .ProxyStateWithoutMessageAuthenticator
+            {
+                step.invalid_authenticators += 1u64
+            }
+            AuditSink.record(config.accounting, AuditEvent {
+                timestamp_unix: now_unix,
+                kind: .System,
+                client_name: client.name.clone(),
+                client_ip: canon_ip.text(),
+                service: role.service_label(),
+                action: "radius_verify",
+                status: "error",
+                detail: std.text.show(e),
+            })
+            return step
+        },
+    }
+
+    let (reply_opt, sign_with_ma): (Option<net.radius.Packet>, bool) = match (role, req.code) {
+        (.Auth, .AccessRequest) | (.RadSec, .AccessRequest) => {
+            let r: net.radius.Packet = handle_radius_access_request(
+                req, secret_bytes, client, canon_ip, role, config, now_unix,
+                mut cache, mut eap_store, mut step,
+            )
+            (.Some(r), true)
+        },
+        (.Acct, .AccountingRequest) | (.RadSec, .AccountingRequest) => {
+            let r: net.radius.Packet = handle_radius_accounting_request(
+                req, client, canon_ip, role, config, now_unix, mut step,
+            )
+            (.Some(r), false)
+        },
+        (_, .StatusServer) => {
+            step.status_server_requests += 1u64
+            AuditSink.touch_client(client.name, now_unix)
+            let code: net.radius.Code = if role is .Acct { .AccountingResponse } else { .AccessAccept }
+            (.Some(net.radius.Packet { code, id: req.id }), true)
+        },
+        _ => (.None, false),
+    }
+
+    let .Some(reply) = reply_opt else { return step }
+    echo_proxy_states(req, mut reply)
+    match try net.radius.encode_response_max(reply, req.authenticator, secret_bytes, sign_with_ma, max_pkt_len) {
+        .Ok(wire) => step.reply_wire = .Some(move wire),
+        .Err(_) => (),
+    }
+    step
+}

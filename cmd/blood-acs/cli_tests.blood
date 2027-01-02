@@ -31,7 +31,9 @@ priv fn p256_sec1_der(key: [u8; 32]) -> Vec<u8> {
 test "cli supports --version, --help, --hash-password, and rejects bad flags" {
     provide {
         std.sys.Host,
+        std.os.Libc,
         std.tasks.PoolTasks,
+        net.sockopt.Sys,
         tls.awslc.Sys,
         tls.awslc.Live,
         acs.PeerLookup.Loopback,
@@ -50,7 +52,9 @@ test "cli supports --version, --help, --hash-password, and rejects bad flags" {
 test "cli --check and TLS 1.3 handshake succeed with tls.awslc.Live" {
     provide {
         std.sys.Host,
+        std.os.Libc,
         std.tasks.PoolTasks,
+        net.sockopt.Sys,
         tls.awslc.Sys,
         tls.awslc.Live,
         acs.PeerLookup.Loopback,
@@ -99,10 +103,19 @@ tls = true
 cert_pem = "${cert_path}"
 key_pem = "${key_path}"
 
+[radius]
+enabled = true
+auth_bind = "127.0.0.1:1812"
+acct_bind = "127.0.0.1:1813"
+radsec_bind = "127.0.0.1:2083"
+radsec_cert_file = "${cert_path}"
+radsec_key_file = "${key_path}"
+
 [[client]]
 name = "lab"
 cidrs = ["127.0.0.1/32"]
 secret = ""
+radius_secret = "lab-rad-secret"
 """
         std.sys.write_text(cfg_path, toml_cfg)?
         assert run_cli(["--config", cfg_path, "--check"]) == 0u8

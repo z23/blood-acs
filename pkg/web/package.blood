@@ -1,6 +1,7 @@
-// Optional embedded Web UI, REST API, live SSE stream, and SQLite audit/revision store (`acs.web`).
+// Optional embedded Web UI, REST API, Prometheus `/metrics`, live SSE stream, and SQLite
+// audit/revision store (`acs.web`).
 //
-// Zero C files, zero `std.Unsafe`, zero Node/npm build dependencies.
+// Zero custom C files, zero `std.Unsafe`, zero Node/npm build dependencies.
 // Only activated when `[web] enabled = true` or `--web-bind` is passed to `blood-acs`.
 Package {
     name: "acs.web"
@@ -11,14 +12,24 @@ Package {
         Dep {
             name: "acs"
             source: .Path { path: "../acs" }
+            allow_ffi: true
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep {
             name: "net.tacacs"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.5"
                 path: "pkg/tacacs"
+            }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep {
+            name: "net.radius"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/radius"
             }
             caps: [.Clock, .Fs, .Net, .Random]
         }
@@ -26,7 +37,7 @@ Package {
             name: "net.ldap"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.5"
                 path: "pkg/ldap"
             }
             caps: [.Clock, .Fs, .Net, .Random]
@@ -35,10 +46,20 @@ Package {
             name: "net.syslog"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.5"
                 path: "pkg/syslog"
             }
             caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep {
+            name: "net.sockopt"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.5"
+                path: "pkg/sockopt"
+            }
+            allow_ffi: true
+            caps: []
         }
         Dep {
             name: "bsqlite"
@@ -56,4 +77,5 @@ Package {
             caps: [.Fs]
         }
     ]
+    ffi: Ffi {}
 }

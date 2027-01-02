@@ -43,6 +43,17 @@ pub struct ConnStep {
     pub close_after_send: bool = false,
     /// `true` when an authentication failure occurred during this step (triggers brute-force delay).
     pub auth_failed: bool = false,
+    pub authen_requests: u64 = 0,
+    pub authen_pass: u64 = 0,
+    pub authen_fail: u64 = 0,
+    pub authen_error: u64 = 0,
+    pub author_requests: u64 = 0,
+    pub author_pass: u64 = 0,
+    pub author_fail: u64 = 0,
+    pub author_error: u64 = 0,
+    pub acct_requests: u64 = 0,
+    pub acct_pass: u64 = 0,
+    pub acct_error: u64 = 0,
 }
 
 /// Per-connection RFC 8907 / RFC 9887 protocol state.
@@ -680,9 +691,17 @@ pub fn ConnectionState.feed_and_process(
         }
         let session_finished: bool = match cmsg {
             .AuthenStart(req) => {
+                step.authen_requests += 1u64
                 let (rep, done): (net.tacacs.AuthenReply, bool) = handle_authen_start(
                     mut conn, hdr, req, config, now_unix, mut cache, mut step,
                 )
+                if done {
+                    match rep.status {
+                        .Pass => step.authen_pass += 1u64,
+                        .Fail => step.authen_fail += 1u64,
+                        _ => step.authen_error += 1u64,
+                    }
+                }
                 let wire_body: Vec<u8> = net.tacacs.encode_authen_reply(rep) catch { e => fail .Protocol(e) }
                 step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
                 done
@@ -691,18 +710,36 @@ pub fn ConnectionState.feed_and_process(
                 let (rep, done): (net.tacacs.AuthenReply, bool) = handle_authen_continue(
                     mut conn, hdr, cont, config, now_unix, mut cache, mut step,
                 )
+                if done {
+                    match rep.status {
+                        .Pass => step.authen_pass += 1u64,
+                        .Fail => step.authen_fail += 1u64,
+                        _ => step.authen_error += 1u64,
+                    }
+                }
                 let wire_body: Vec<u8> = net.tacacs.encode_authen_reply(rep) catch { e => fail .Protocol(e) }
                 step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
                 done
             },
             .AuthorRequest(req) => {
+                step.author_requests += 1u64
                 let resp: net.tacacs.AuthorResponse = handle_author_request(conn, req, config, now_unix, mut cache)
+                match resp.status {
+                    .PassAdd | .PassRepl => step.author_pass += 1u64,
+                    .Fail => step.author_fail += 1u64,
+                    _ => step.author_error += 1u64,
+                }
                 let wire_body: Vec<u8> = net.tacacs.encode_author_response(resp) catch { e => fail .Protocol(e) }
                 step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
                 true
             },
             .AcctRequest(req) => {
+                step.acct_requests += 1u64
                 let rep: net.tacacs.AcctReply = handle_acct_request(conn, req, config, now_unix)
+                match rep.status {
+                    .Success => step.acct_pass += 1u64,
+                    _ => step.acct_error += 1u64,
+                }
                 let wire_body: Vec<u8> = net.tacacs.encode_acct_reply(rep) catch { e => fail .Protocol(e) }
                 step.outbound.push(encode_reply_packet(conn, hdr, wire_body.view_of())?)
                 true

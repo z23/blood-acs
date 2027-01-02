@@ -1,8 +1,8 @@
-# Example configuration for `blood-acs` — Clean-room Access Control Server
-# (TACACS+ RFC 8907 / RFC 9887 + LDAPv3/Active Directory)
+# Example configuration for `blood-acs` v0.2.0 — Clean-room Access Control Server
+# (TACACS+ RFC 8907 / RFC 9887 + RADIUS RFC 2865 / 2866 / 3579 / 5997 + RadSec RFC 6614 + LDAPv3/AD)
 #
 # Validate before deploying:
-#   blood-acs --config examples/blood-acs.toml --check
+#   ACS_CORE_SECRET=s3cr3t blood-acs --config examples/blood-acs.toml --check
 #
 # Generate Argon2id password hashes for local / break-glass accounts:
 #   blood-acs --hash-password 'my-strong-secret'
@@ -28,6 +28,7 @@ name = "tacacs-tcp"
 bind = "0.0.0.0:49"
 tls = false
 single_connect = true
+# bind_interface = "mgmt0"         # Optional VRF / management interface (SO_BINDTODEVICE / IP_BOUND_IF)
 
 # Modern RFC 9887 TACACS+ over TLS 1.3 listener (port 300, no MD5 obfuscation)
 # [[listener]]
@@ -37,12 +38,25 @@ single_connect = true
 # cert_pem = "/etc/blood-acs/server.crt"
 # key_pem = "/etc/blood-acs/server.key"
 # single_connect = true
+# bind_interface = "mgmt0"
 
-# Authorized NAS / router / switch client CIDRs (longest-prefix match)
+# RADIUS (UDP 1812 Auth / 1813 Acct) & RFC 6614 RadSec (TLS 1.3 TCP 2083) AAA Plane
+[radius]
+enabled = false
+auth_bind = "0.0.0.0:1812"         # Set "" to disable UDP auth listener
+acct_bind = "0.0.0.0:1813"         # Set "" to disable UDP acct listener
+radsec_bind = ""                   # e.g. "0.0.0.0:2083" for RFC 6614 RADIUS over TLS 1.3
+radsec_cert_file = ""              # Required when radsec_bind is non-empty (e.g. "/etc/blood-acs/radsec.crt")
+radsec_key_file = ""               # Required when radsec_bind is non-empty (e.g. "/etc/blood-acs/radsec.key")
+require_message_authenticator = true # RFC 3579 / Blast-RADIUS (CVE-2024-3596) defense
+# bind_interface = "mgmt0"         # Optional VRF / management interface binding
+
+# Authorized NAS / router / switch / WLC / BNG client CIDRs (longest-prefix match)
 [[client]]
 name = "core-routers"
 cidrs = ["10.0.0.0/8", "198.51.100.0/24", "2001:db8:1::/48"]
 secret = "${ACS_CORE_SECRET}"
+# radius_secret = "${ACS_CORE_RADIUS_SECRET}" # Optional; falls back to `secret` on UDP or "radsec" on RadSec TLS
 single_connect = true
 
 [[client]]
@@ -77,11 +91,15 @@ single_connect = true
 # ldap = "NOC-Operators"
 # group = "noc"
 
-# RBAC Policy Groups (supports inheritance via `parents`)
+# RBAC Policy Groups (supports inheritance via `parents`, TACACS+ service/cmd rules, and RADIUS reply policy)
 [[group]]
 name = "readonly"
 priv_lvl = 1
 default_cmd_permit = false
+radius_filter_id = "ACL-MGMT-READONLY"
+radius_service_type = 6            # Administrative-User (6) / NAS-Prompt-User (7)
+radius_session_timeout = 3600
+radius_avpairs = ["shell:priv-lvl=1"]
 
 [[group.service]]
 name = "shell"
@@ -102,6 +120,9 @@ name = "noc"
 parents = ["readonly"]
 priv_lvl = 7
 default_cmd_permit = false
+radius_filter_id = "ACL-MGMT-NOC"
+radius_session_timeout = 7200
+radius_avpairs = ["shell:priv-lvl=7"]
 # Optional UTC access window:
 # time_window = { days = "mon-fri", start = "07:00", end = "19:00" }
 
@@ -120,6 +141,10 @@ name = "netops"
 parents = ["noc"]
 priv_lvl = 15
 default_cmd_permit = true
+radius_filter_id = "ACL-MGMT-NETOPS"
+radius_service_type = 6
+radius_session_timeout = 28800
+radius_avpairs = ["shell:priv-lvl=15", "shell:roles=\"network-admin\""]
 
 [[group.service]]
 name = "shell"
@@ -155,11 +180,12 @@ log_authen = true
 log_author = true
 log_acct = true
 
-# Optional zero-build embedded Web UI & REST/SSE API (disabled by default; zero overhead when off)
+# Optional zero-build embedded Web UI, REST/SSE API, & Prometheus `/metrics`
 # Enable here or override bind at runtime with `--web-bind 127.0.0.1:8080`
 # [web]
 # enabled = true
 # bind = "127.0.0.1:8080"
+# # bind_interface = "mgmt0"
 # tls = false
 # # cert_pem = "/etc/blood-acs/web.crt"
 # # key_pem = "/etc/blood-acs/web.key"
@@ -167,6 +193,7 @@ log_acct = true
 # read_only = false                # Set true (or pass --web-readonly) for GitOps deployments
 # session_secret = "${ACS_WEB_SECRET}" # Optional; ephemeral CSPRNG key generated on startup if omitted
 # session_ttl_secs = 28800
+# # metrics_token = "${ACS_METRICS_TOKEN}" # Optional Bearer token protecting GET /metrics
 # # ldap_admin_groups = ["netops"] # Optional: allow LDAP users mapped to these groups to log in as admin
 #
 # [[web.admin]]
@@ -174,4 +201,3 @@ log_acct = true
 # # Generate with: blood-acs --hash-password '<secret>'
 # password = "clear:change-me-web-admin"
 # role = "admin"                   # "admin" (full CRUD/reload) | "auditor" (read-only + simulator + CSV)
-

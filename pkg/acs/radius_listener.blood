@@ -1,0 +1,390 @@
+/// RADIUS UDP (ports 1812 / 1813, RFC 2865 / 2866 / 5080 / 5997) and RadSec TLS 1.3
+/// (port 2083, RFC 6614) runtime listeners (`namespace acs`).
+///
+/// Integrates `net.radius.DedupCache` for UDP duplicate suppression, `net.radius.TcpStream`
+/// for multi-packet RadSec stream framing over `tls.Tls`, live `SIGHUP` config hot-reload,
+/// and lock-free Prometheus telemetry updates on [[Runtime]].
+namespace acs
+
+priv fn apply_radius_step_metrics(rt: Runtime, step: RadiusStep, cache_hits: u64, cache_misses: u64) {
+    if step.access_requests > 0u64 {
+        let _ = rt.metrics.radius_access_requests_total.fetch_add(step.access_requests, .Relaxed)
+    }
+    if step.access_accepts > 0u64 {
+        let _ = rt.metrics.radius_access_accepts_total.fetch_add(step.access_accepts, .Relaxed)
+    }
+    if step.access_rejects > 0u64 {
+        let _ = rt.metrics.radius_access_rejects_total.fetch_add(step.access_rejects, .Relaxed)
+    }
+    if step.access_challenges > 0u64 {
+        let _ = rt.metrics.radius_access_challenges_total.fetch_add(step.access_challenges, .Relaxed)
+    }
+    if step.accounting_requests > 0u64 {
+        let _ = rt.metrics.radius_accounting_requests_total.fetch_add(step.accounting_requests, .Relaxed)
+    }
+    if step.status_server_requests > 0u64 {
+        let _ = rt.metrics.radius_status_server_requests_total.fetch_add(step.status_server_requests, .Relaxed)
+    }
+    if step.invalid_authenticators > 0u64 {
+        let _ = rt.metrics.radius_invalid_authenticators_total.fetch_add(step.invalid_authenticators, .Relaxed)
+    }
+    if cache_hits > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_hits_total.fetch_add(cache_hits, .Relaxed)
+    }
+    if cache_misses > 0u64 {
+        let _ = rt.metrics.ldap_group_cache_misses_total.fetch_add(cache_misses, .Relaxed)
+    }
+}
+
+priv fn clone_eap_store(src: EapStateStore) -> EapStateStore {
+    let entries: Vec<EapChallengeEntry> = Vec.with_capacity(src.entries.len())
+    for i in 0..src.entries.len() {
+        entries.push(EapChallengeEntry {
+            state_token: src.entries[i].state_token,
+            username: src.entries[i].username.clone(),
+            challenge: src.entries[i].challenge,
+            eap_id: src.entries[i].eap_id,
+            client_ip: src.entries[i].client_ip,
+            expires_unix: src.entries[i].expires_unix,
+        })
+    }
+    EapStateStore {
+        entries,
+        max_entries: src.max_entries,
+        ttl_secs: src.ttl_secs,
+    }
+}
+
+/// Runs one RADIUS packet through [[Runtime]]'s live configuration, shared [[GroupCache]],
+/// and shared [[EapStateStore]], updating atomic Prometheus telemetry counters.
+pub fn process_radius_packet_with_runtime(
+    raw: [u8],
+    peer_ip: std.sys.IpAddr,
+    role: RadiusPortRole,
+    rt: Runtime,
+) -> RadiusStep needs { std.sys.Clock, std.sys.Random, Directory, AuditSink } {
+    let now_unix: i64 = now_unix_secs()
+    let (config, cache_snap, eap_snap): (Config, GroupCache, EapStateStore) = std.sync.Mutex.with<
+        RuntimeState,
+        (Config, GroupCache, EapStateStore),
+    >(rt.state, |mut st: RuntimeState| -> (Config, GroupCache, EapStateStore) {
+        (st.config.clone(), st.cache.clone(), clone_eap_store(st.eap_states))
+    })
+    let step: RadiusStep = process_radius_packet(
+        raw, peer_ip, role, config, now_unix, mut cache_snap, mut eap_snap,
+    )
+    let (hits, misses): (u64, u64) = cache_snap.take_stats_delta()
+    std.sync.Mutex.with<RuntimeState, ()>(rt.state, |mut st: RuntimeState| -> () {
+        st.cache = cache_snap.clone()
+        st.eap_states.clear()
+        st.eap_states = clone_eap_store(eap_snap)
+    })
+    eap_snap.clear()
+    apply_radius_step_metrics(rt, step, hits, misses)
+    step
+}
+
+/// Builds a `tls.Server` for RFC 6614 RadSec (TLS 1.3 with ALPN `["radius/tls"]`).
+pub fn build_radsec_tls_server_from_pem(
+    cert_pem: [u8],
+    key_pem: [u8],
+) -> tls.Server needs { tls.Tls } fails { Error } {
+    let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(cert_pem, key_pem, []) catch {
+        e => fail .Tls { detail: std.text.show(e) }
+    }
+    open_tls_server(tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: [net.radius.RADSEC_ALPN],
+    })?
+}
+
+/// Loads a `tls.Server` for RFC 6614 RadSec from PEM files on disk.
+pub fn load_radsec_tls_server_from_pem(
+    cert_path: str,
+    key_path: str,
+) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { Error } {
+    let cert_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(cert_path, mut cert_bytes) catch { e => fail .Io(e) }
+    let key_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(key_path, mut key_bytes) catch { e => fail .Io(e) }
+    let res = try build_radsec_tls_server_from_pem(cert_bytes.view_of(), key_bytes.view_of())
+    std.crypto.Wipe.wipe_in_place(mut key_bytes)
+    res?
+}
+
+/// Runs a non-blocking UDP RADIUS listener loop (`Auth` on 1812 or `Acct` on 1813) with
+/// RFC 5080 duplicate suppression (`net.radius.DedupCache`) until `rt.should_stop()`.
+pub fn run_radius_udp_loop(
+    fd: std.os.Fd,
+    role: RadiusPortRole,
+    rt: Runtime,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Directory, AuditSink
+} fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io(e) }
+    let seed: [u8; 16] = net.radius.random_authenticator() catch { e => fail .Radius(e) }
+    let dedup: net.radius.DedupCache = net.radius.DedupCache.with_seed(
+        net.radius.DedupConfig { reply_ttl_ms: 5000u64, inflight_ttl_ms: 15_000u64, max_entries: 4096u64 },
+        seed,
+    )
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(net.radius.MAX_PACKET_LEN)
+
+    loop {
+        if rt.should_stop() { break }
+        let ready: bool = match try wait_fd_ns(fd.borrow(), false, 150_000_000u64) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if !ready { continue }
+
+        loop {
+            if rt.should_stop() { break }
+            rx.clear()
+            let info: std.sys.DatagramInfo = match try std.sys.Net.recv_from(fd, mut rx, net.radius.MAX_PACKET_LEN) {
+                .Ok(di) => di,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(_) => break,
+            }
+            let raw: [u8] = rx.view_of()
+            if raw.len() < net.radius.HEADER_LEN {
+                continue
+            }
+
+            // Build RFC 5080 dedup key from peer socket address and raw RADIUS 20-byte header.
+            let req_auth: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { req_auth[i] = raw[4u64 + i] }
+            let dkey: net.radius.DedupKey = net.radius.DedupKey {
+                peer: info.addr,
+                id: raw[1],
+                code: net.radius.Code.from_u8(raw[0]),
+                authenticator: req_auth,
+            }
+            let now_ms: u64 = std.perf.now_ns() / 1_000_000u64
+            match dedup.check_or_insert(dkey, now_ms) {
+                .InFlight => continue,
+                .CachedReply(cached_wire) => {
+                    let _ = match try std.sys.Net.send_to(fd, info.addr, cached_wire.view_of()) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    continue
+                },
+                .New => (),
+            }
+
+            let step: RadiusStep = process_radius_packet_with_runtime(raw, info.addr.ip(), role, rt)
+            if step.auth_failed {
+                pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
+            }
+            match step.reply_wire {
+                .Some(wire) => {
+                    let done_ms: u64 = std.perf.now_ns() / 1_000_000u64
+                    dedup.complete(dkey, wire.clone(), done_ms)
+                    let _ = match try std.sys.Net.send_to(fd, info.addr, wire.view_of()) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                },
+                .None => dedup.abandon(dkey),
+            }
+        }
+    }
+}
+
+/// Serves a single accepted RFC 6614 RadSec (RADIUS over TLS 1.3) connection using
+/// `net.radius.TcpStream` to frame multi-packet streams cleanly until peer close,
+/// idle timeout, framing error, or server stop.
+pub fn serve_radsec_connection(
+    move fd: std.os.Fd,
+    tls_server: tls.Server,
+    rt: Runtime,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    tls.Tls, PeerLookup, Directory, AuditSink
+} {
+    let peer_opt: Option<std.sys.IpAddr> = PeerLookup.peer_ip(fd)
+    let .Some(peer_ip) = peer_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let canon_ip: std.sys.IpAddr = canonicalize_ip(peer_ip)
+    let cfg: Config = rt.snapshot_config()
+    if match_client_for_ip(cfg.clients.view_of(), canon_ip) is .None {
+        AuditSink.record(cfg.accounting, AuditEvent {
+            timestamp_unix: now_unix_secs(),
+            kind: .System,
+            client_ip: canon_ip.text(),
+            service: "radsec",
+            action: "connect",
+            status: "deny",
+            detail: "unconfigured NAS client IP (RadSec TLS)",
+        })
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let .Some(stream) = handshake_tls_server(tls_server, move fd, cfg.limits.read_timeout_ms) else {
+        return
+    }
+
+    let _ = rt.metrics.radius_radsec_connections_total.fetch_add(1u64, .Relaxed)
+    let cur: tls.io.Stream = move stream
+    let framer: net.radius.TcpStream = net.radius.TcpStream.with_limits(
+        net.radius.MAX_TCP_PACKET_LEN,
+        cfg.limits.max_buffer_len,
+    )
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let last_activity: u64 = std.perf.now_ns()
+    let idle_ns: u64 = cfg.limits.idle_timeout_ms.to_u64() * 1_000_000u64
+
+    loop {
+        if rt.should_stop() { break }
+        if std.perf.now_ns() - last_activity >= idle_ns { break }
+        plain.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { continue }
+                last_activity = std.perf.now_ns()
+                if (try framer.push(plain.view_of())) is .Err(_) {
+                    break
+                }
+                let stream_ok: bool = loop {
+                    let frame_opt: Option<Vec<u8>> = match try framer.next_frame() {
+                        .Ok(opt) => opt,
+                        .Err(_) => break false,
+                    }
+                    let .Some(frame) = frame_opt else { break true }
+                    let step: RadiusStep = process_radius_packet_with_runtime(
+                        frame.view_of(), canon_ip, .RadSec, rt,
+                    )
+                    if step.auth_failed {
+                        pause_ms_nonblocking(rt.snapshot_config().limits.auth_fail_delay_ms)
+                    }
+                    if step.reply_wire is .Some(wire) {
+                        let write_timeout: u32 = rt.snapshot_config().limits.write_timeout_ms
+                        let (next_s, err_opt): (tls.io.Stream, Option<Error>) = send_all_tls(
+                            move cur,
+                            wire.view_of(),
+                            write_timeout,
+                        )
+                        cur = move next_s
+                        if err_opt is .Some(_) {
+                            break false
+                        }
+                    }
+                }
+                if !stream_ok { break }
+            },
+            .Blocked => {
+                let _ = match try wait_fd_ns(cur.borrow_fd(), cur.wants_write(), 200_000_000u64) {
+                    .Ok(_) => (),
+                    .Err(_) => break,
+                }
+            },
+            .Ended => break,
+            .Failed { .. } => break,
+        }
+    }
+    let _ = cur.shutdown_write().close()
+}
+
+priv fn accept_radsec_into_channel(
+    listener_fd: std.os.Fd,
+    rt: Runtime,
+    ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if rt.should_stop() { break }
+        let ready: bool = match try wait_fd_ns(listener_fd.borrow(), false, 150_000_000u64) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if !ready { continue }
+        match try std.sys.Net.accept_nonblocking(listener_fd) {
+            .Ok(conn_fd) => {
+                let max_conns: u64 = rt.snapshot_config().limits.max_connections
+                let prev: u64 = rt.radsec_active_conns.fetch_add(1u64, .AcqRel)
+                if prev >= max_conns {
+                    let _ = rt.radsec_active_conns.fetch_sub(1u64, .AcqRel)
+                    std.sys.Net.close_quiet(move conn_fd)
+                    continue
+                }
+                match ch.try_send(move conn_fd) {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        let _ = rt.radsec_active_conns.fetch_sub(1u64, .AcqRel)
+                        match move err {
+                            .Full { item } => std.sys.Net.close_quiet(move item),
+                            .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                    },
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Runs an RFC 6614 RadSec TLS 1.3 listener accept loop backed by a bounded worker pool
+/// on an already-bound `listener_fd` until `rt.should_stop()` becomes `true`.
+pub fn run_radsec_listener_loop(
+    listener_fd: std.os.Fd,
+    rt: Runtime,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.tasks.Tasks, tls.Tls, PeerLookup, Directory, AuditSink
+} fails { Error } {
+    std.sys.Net.set_nonblocking(listener_fd, true) catch { e => fail .Io(e) }
+    let probe_ts: tls.Server = build_radsec_tls_server_from_pem(cert_pem.view_of(), key_pem.view_of())?
+    tls.Tls.close_server(move probe_ts)
+
+    let max_c: u64 = rt.snapshot_config().limits.max_connections
+    let worker_count: u64 = if max_c < 16u64 { if max_c == 0u64 { 1u64 } else { max_c } } else { 16u64 }
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(worker_count * 2u64)
+    defer std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move fd)
+    })
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(worker_count)
+        for _ in 0..worker_count {
+            workers.push(fork {
+                match try build_radsec_tls_server_from_pem(cert_pem.view_of(), key_pem.view_of()) {
+                    .Ok(ts) => {
+                        defer tls.Tls.close_server(move ts)
+                        loop {
+                            match try ch.recv() {
+                                .Ok(conn_fd) => {
+                                    defer { let _ = rt.radsec_active_conns.fetch_sub(1u64, .AcqRel) }
+                                    serve_radsec_connection(move conn_fd, ts, rt)
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        loop {
+                            match try ch.recv() {
+                                .Ok(conn_fd) => {
+                                    let _ = rt.radsec_active_conns.fetch_sub(1u64, .AcqRel)
+                                    std.sys.Net.close_quiet(move conn_fd)
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                    },
+                }
+            })
+        }
+        accept_radsec_into_channel(listener_fd, rt, ch)
+        ch.close()
+        for w in move workers {
+            let _ = std.tasks.Task.join(move w)
+        }
+    }
+}

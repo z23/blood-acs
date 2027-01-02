@@ -1,9 +1,10 @@
-/// Core configuration, policy, identity, and audit types for the clean-room
-/// RFC 8907 + RFC 9887 TACACS+ server (`namespace acs`).
+/// Core configuration, policy, identity, telemetry, and audit types for the clean-room
+/// TACACS+ (RFC 8907 / RFC 9887) and RADIUS / RadSec (RFC 2865 / 2866 / 3579 / 5997 / 6614)
+/// Access Control Server (`namespace acs`).
 namespace acs
 
-/// Current server version string reported by `--version` and logs.
-pub const SERVER_VERSION: str = "0.1.1"
+/// Current server version string reported by `--version`, `/metrics`, and logs.
+pub const SERVER_VERSION: str = "0.2.0"
 
 /// Default limits applied when `[limits]` fields are omitted from TOML config.
 pub const DEFAULT_MAX_CONNECTIONS: u64 = 256
@@ -27,8 +28,10 @@ pub enum Error {
     BadPasswordHash { detail: str },
     Crypto { detail: str },
     Protocol(net.tacacs.Error),
+    Radius(net.radius.Error),
     Ldap(net.ldap.Error),
     Syslog(net.syslog.Error),
+    Sockopt { detail: str },
     Tls { detail: str },
     Io(std.sys.IoError),
     PeerDenied { peer: str },
@@ -44,7 +47,7 @@ pub struct Cidr {
     pub prefix_len: u8,
 }
 
-/// Network listener definition (`[[listener]]` in TOML).
+/// TACACS+ network listener definition (`[[listener]]` in TOML).
 ///
 /// When `tls` is `true`, the listener operates in RFC 9887 TACACS+ over TLS 1.3 mode:
 /// legacy MD5 body obfuscation is forbidden and packets must carry `FLAG_UNENCRYPTED`.
@@ -57,17 +60,47 @@ pub struct Listener {
     pub key_pem_path: str = "",
     pub single_connect: bool = true,
     pub allow_unencrypted: bool = false,
+    pub bind_interface: Option<str> = .None,
 }
 
-/// Authorized TACACS+ client (NAS / router / switch) CIDR group (`[[client]]` in TOML).
+/// RADIUS (RFC 2865 / 2866 / 3579 / 5997) and RadSec over TLS 1.3 (RFC 6614) configuration
+/// (`[radius]` in TOML).
+@derive(std.Eq, std.Show)
+pub struct RadiusConfig {
+    pub enabled: bool = false,
+    pub auth_bind: str = "0.0.0.0:1812",
+    pub acct_bind: str = "0.0.0.0:1813",
+    pub radsec_bind: str = "",
+    pub radsec_cert_file: str = "",
+    pub radsec_key_file: str = "",
+    pub require_message_authenticator: bool = true,
+    pub bind_interface: Option<str> = .None,
+}
+
+/// Authorized AAA client (NAS / router / switch / WLC / BNG) CIDR group (`[[client]]` in TOML).
 @derive(std.Eq, std.Show)
 pub struct NasClient {
     pub name: str,
     pub cidrs: Vec<Cidr> = [],
     pub secret: str = "",
+    pub radius_secret: Option<str> = .None,
     pub single_connect: Option<bool> = .None,
     pub welcome_banner: str = "",
     pub reject_banner: str = "",
+}
+
+/// Resolves the effective RADIUS shared secret for `c`:
+/// - For RFC 6614 RadSec (`is_radsec == true`), defaults to `"radsec"` unless overridden by `radius_secret`.
+/// - For UDP RADIUS (`is_radsec == false`), uses `radius_secret` when set, falling back to `secret`.
+pub fn NasClient.effective_radius_secret(c: NasClient, is_radsec: bool) -> str {
+    match c.radius_secret {
+        .Some(rs) if !rs.is_empty() => rs.clone(),
+        _ => if is_radsec {
+            net.radius.RADSEC_DEFAULT_SECRET.clone()
+        } else {
+            c.secret.clone()
+        },
+    }
 }
 
 /// Password verification specification for local users and `enable` secrets.
@@ -79,7 +112,7 @@ pub enum PasswordSpec {
     Pbkdf2Sha256 { phc: str },
     /// Salted SHA-256 (`$sha256$<hex-salt>$<hex-hash>`).
     Sha256Salted { phc: str },
-    /// Explicit cleartext (`clear:<secret>`); required only for legacy CHAP/MS-CHAPv1/MS-CHAPv2.
+    /// Explicit cleartext (`clear:<secret>`); required for CHAP / MS-CHAPv1 / MS-CHAPv2 / EAP-MD5.
     Clear { value: str },
     /// Delegate password verification to the configured LDAP/AD backend.
     Ldap,
@@ -101,7 +134,7 @@ pub struct LocalUser {
     pub default_service_permit: bool = false,
 }
 
-/// Maps an LDAP / Active Directory group CN or DN to a TACACS+ policy group name.
+/// Maps an LDAP / Active Directory group CN or DN to an AAA policy group name.
 @derive(std.Eq, std.Show)
 pub struct GroupMapping {
     pub ldap_group: str,
@@ -167,8 +200,9 @@ pub struct TimeWindow {
     pub end_minute: u16 = 1440u16,
 }
 
-/// RBAC policy group (`[[group]]` in TOML) supporting inheritance, service AV-pairs,
-/// per-command regex rules, host/source CIDR restrictions, and UTC time windows.
+/// RBAC policy group (`[[group]]` in TOML) supporting inheritance, TACACS+ service AV-pairs &
+/// per-command regex rules, RADIUS reply attributes (`Filter-Id`, `Service-Type`,
+/// `Session-Timeout`, `Cisco-AVPair`, `Class`), host/source CIDR restrictions, and UTC time windows.
 @derive(std.Eq, std.Show)
 pub struct PolicyGroup {
     pub name: str,
@@ -181,6 +215,10 @@ pub struct PolicyGroup {
     pub allowed_clients: Vec<str> = [],
     pub allowed_rem_cidrs: Vec<Cidr> = [],
     pub time_window: Option<TimeWindow> = .None,
+    pub radius_filter_id: Option<str> = .None,
+    pub radius_service_type: Option<u32> = .None,
+    pub radius_session_timeout: Option<u32> = .None,
+    pub radius_avpairs: Vec<str> = [],
 }
 
 /// Syslog transport framing mode.
@@ -240,7 +278,7 @@ pub struct WebAdmin {
     pub role: WebRole = .Admin,
 }
 
-/// Optional embedded Web UI & REST API configuration (`[web]` in TOML).
+/// Optional embedded Web UI, REST API, and Prometheus `/metrics` configuration (`[web]` in TOML).
 @derive(std.Eq, std.Show)
 pub struct WebConfig {
     pub enabled: bool = false,
@@ -254,12 +292,15 @@ pub struct WebConfig {
     pub session_ttl_secs: u64 = 28_800,
     pub admins: Vec<WebAdmin> = [],
     pub ldap_admin_groups: Vec<str> = [],
+    pub bind_interface: Option<str> = .None,
+    pub metrics_token: Option<str> = .None,
 }
 
 /// Complete validated Access Control Server configuration.
 @derive(std.Eq, std.Show)
 pub struct Config {
     pub listeners: Vec<Listener> = [],
+    pub radius: RadiusConfig = RadiusConfig {},
     pub clients: Vec<NasClient> = [],
     pub users: Vec<LocalUser> = [],
     pub groups: Vec<PolicyGroup> = [],
@@ -303,6 +344,41 @@ pub struct RuntimeStats {
     pub groups_count: u64 = 0,
 }
 
+/// Point-in-time Prometheus telemetry snapshot across TACACS+, RADIUS/RadSec, and LDAP group cache.
+@derive(std.Eq, std.Show)
+pub struct MetricsSnapshot {
+    pub started_unix: i64 = 0,
+    pub reload_count: u64 = 0,
+    pub tacacs_active_connections: u64 = 0,
+    pub tacacs_connections_total: u64 = 0,
+    pub tacacs_authen_requests_total: u64 = 0,
+    pub tacacs_authen_pass_total: u64 = 0,
+    pub tacacs_authen_fail_total: u64 = 0,
+    pub tacacs_authen_error_total: u64 = 0,
+    pub tacacs_author_requests_total: u64 = 0,
+    pub tacacs_author_pass_total: u64 = 0,
+    pub tacacs_author_fail_total: u64 = 0,
+    pub tacacs_author_error_total: u64 = 0,
+    pub tacacs_acct_requests_total: u64 = 0,
+    pub tacacs_acct_pass_total: u64 = 0,
+    pub tacacs_acct_error_total: u64 = 0,
+    pub radius_access_requests_total: u64 = 0,
+    pub radius_access_accepts_total: u64 = 0,
+    pub radius_access_rejects_total: u64 = 0,
+    pub radius_access_challenges_total: u64 = 0,
+    pub radius_accounting_requests_total: u64 = 0,
+    pub radius_status_server_requests_total: u64 = 0,
+    pub radius_radsec_active_connections: u64 = 0,
+    pub radius_radsec_connections_total: u64 = 0,
+    pub radius_invalid_authenticators_total: u64 = 0,
+    pub ldap_group_cache_hits_total: u64 = 0,
+    pub ldap_group_cache_misses_total: u64 = 0,
+    pub ldap_group_cache_entries: u64 = 0,
+    pub clients_count: u64 = 0,
+    pub users_count: u64 = 0,
+    pub groups_count: u64 = 0,
+}
+
 /// Resolved identity produced by authentication or authorization directory lookup.
 @derive(std.Eq, std.Show)
 pub struct AuthIdentity {
@@ -335,7 +411,7 @@ pub fn AuditKind.label(k: AuditKind) -> str {
     }
 }
 
-/// Structured audit/accounting event emitted to JSONL and/or RFC 5424 Syslog.
+/// Structured audit/accounting event emitted to JSONL, RFC 5424 Syslog, and optional SQLite + SSE.
 @derive(std.Eq, std.Show)
 pub struct AuditEvent {
     pub timestamp_unix: i64 = 0,

@@ -1,0 +1,727 @@
+/// Unit and live loopback integration tests for the RADIUS (RFC 2865 / 2866 / 3579 / 5997)
+/// and RadSec over TLS 1.3 (RFC 6614) AAA plane, VRF `bind_interface` config, and Prometheus telemetry.
+namespace acs
+
+priv fn radius_test_config() -> Config {
+    let salt: [u8; 16] = [0x5au8; 16]
+    let a2_hash: str = match try hash_argon2id("argon-secret", salt, 64u32, 1u32, 1u32) {
+        .Ok(h) => h,
+        .Err(_) => "deny",
+    }
+    let a2_spec: PasswordSpec = match try parse_password_spec(a2_hash) {
+        .Ok(s) => s,
+        .Err(_) => .Deny,
+    }
+    Config {
+        welcome_banner: "Welcome",
+        reject_banner: "Access denied by policy.",
+        radius: RadiusConfig {
+            enabled: true,
+            auth_bind: "127.0.0.1:1812",
+            acct_bind: "127.0.0.1:1813",
+            require_message_authenticator: true,
+        },
+        clients: [
+            NasClient {
+                name: "lab-bng",
+                cidrs: [Cidr { ip: .V4(std.sys.Ipv4Addr.LOCALHOST), prefix_len: 32u8 }],
+                secret: "tacacs-fallback-secret",
+                radius_secret: .Some("radius-udp-secret"),
+            },
+        ],
+        groups: [
+            PolicyGroup {
+                name: "readonly",
+                priv_lvl: .Some(1u8),
+                radius_filter_id: .Some("ACL-RO"),
+                radius_service_type: .Some(7u32),
+                radius_session_timeout: .Some(1800u32),
+                radius_avpairs: ["shell:priv-lvl=1"],
+            },
+            PolicyGroup {
+                name: "netops",
+                parent_groups: ["readonly"],
+                priv_lvl: .Some(15u8),
+                radius_filter_id: .Some("ACL-NETOPS"),
+                radius_service_type: .Some(6u32),
+                radius_session_timeout: .Some(28800u32),
+                radius_avpairs: ["shell:priv-lvl=15", "shell:roles=\"network-admin\""],
+            },
+        ],
+        users: [
+            LocalUser {
+                username: "alice",
+                password: a2_spec,
+                groups: ["netops"],
+            },
+            LocalUser {
+                username: "chapuser",
+                password: .Clear { value: "chap-s3cr3t" },
+                groups: ["netops"],
+            },
+        ],
+        limits: Limits { auth_fail_delay_ms: 0u32 },
+    }
+}
+
+test "radius config validation, bind_interface checks, secret fallback, and TOML round-trip" {
+    provide { std.sys.Host } {
+        let toml_text: str = """
+welcome_banner = "Core AAA"
+reject_banner = "Rejected."
+
+[[listener]]
+name = "tacacs-tcp"
+bind = "127.0.0.1:4949"
+bind_interface = "mgmt0"
+
+[radius]
+enabled = true
+auth_bind = "127.0.0.1:11812"
+acct_bind = "127.0.0.1:11813"
+radsec_bind = "127.0.0.1:12083"
+radsec_cert_file = "/etc/blood-acs/radsec.crt"
+radsec_key_file = "/etc/blood-acs/radsec.key"
+require_message_authenticator = true
+bind_interface = "vrf-mgmt"
+
+[[client]]
+name = "pe-core"
+cidrs = ["10.0.0.0/8"]
+secret = "tac-secret"
+radius_secret = "rad-override"
+
+[[client]]
+name = "edge-wlc"
+cidrs = ["192.0.2.0/24"]
+secret = "shared-fallback"
+
+[[group]]
+name = "netops"
+priv_lvl = 15
+default_cmd_permit = true
+radius_filter_id = "ACL-MGMT-IN"
+radius_service_type = 6
+radius_session_timeout = 14400
+radius_avpairs = ["shell:priv-lvl=15", "ip:inacl#1=permit ip any any"]
+
+[[user]]
+username = "ops"
+password = "clear:ops-pw"
+groups = ["netops"]
+
+[web]
+enabled = true
+bind = "127.0.0.1:18080"
+bind_interface = "mgmt0"
+metrics_token = "prom-bearer-secret"
+
+[[web.admin]]
+username = "admin"
+password = "clear:admin-pw"
+role = "admin"
+"""
+        let parsed: Config = parse_config(toml_text)?
+        assert parsed.radius.enabled
+        assert parsed.radius.bind_interface == .Some("vrf-mgmt")
+        assert parsed.listeners[0].bind_interface == .Some("mgmt0")
+        assert parsed.clients[0].effective_radius_secret(false) == "rad-override"
+        assert parsed.clients[0].effective_radius_secret(true) == "rad-override"
+        assert parsed.clients[1].effective_radius_secret(false) == "shared-fallback"
+        assert parsed.clients[1].effective_radius_secret(true) == "radsec"
+
+        // Full canonical TOML round-trip preserves [radius], bind_interface, radius_secret,
+        // group RADIUS policy attributes, and [web].metrics_token.
+        let rendered: str = render_config_toml(parsed)
+        let reparsed: Config = parse_config(rendered)?
+        assert reparsed == parsed
+
+        // Reject non-empty radsec_bind without cert/key files.
+        let bad_radsec: str = """
+[radius]
+enabled = true
+radsec_bind = "127.0.0.1:2083"
+[[client]]
+name = "c"
+cidrs = ["127.0.0.1/32"]
+secret = "s"
+"""
+        assert (try parse_config(bad_radsec)) is .Err(.Config { .. })
+
+        // Reject overlong (>15 chars) IFNAMSIZ bind_interface.
+        let bad_iface: str = """
+[[listener]]
+bind = "127.0.0.1:49"
+bind_interface = "interface-name-way-too-long"
+[[client]]
+name = "c"
+cidrs = ["127.0.0.1/32"]
+secret = "s"
+"""
+        assert (try parse_config(bad_iface)) is .Err(.Config { .. })
+    }
+}
+
+test "radius Message-Authenticator enforcement, invalid authenticator counter, and EapStateStore TTL/replay" {
+    provide { std.sys.Host, Directory.Disabled, AuditSink.Null } {
+        let cfg: Config = radius_test_config()
+        let cache: GroupCache = GroupCache.new()
+        let eap_store: EapStateStore = EapStateStore.with_limits(2u64, 30i64)
+        let peer_v4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+        let peer_mapped: std.sys.IpAddr = std.sys.IpAddr.parse_bytes("::ffff:127.0.0.1")?
+        let req_auth: [u8; 16] = [0x31u8; 16]
+
+        // 1. Access-Request WITHOUT Message-Authenticator when require_message_authenticator = true
+        //    is silently dropped and increments invalid_authenticators.
+        let hidden: Vec<u8> = net.radius.pap_hide_password("argon-secret", "radius-udp-secret", req_auth)?
+        let unsigned_pkt: net.radius.Packet = net.radius.Packet {
+            code: .AccessRequest,
+            id: 7u8,
+            authenticator: req_auth,
+            attrs: [
+                net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                net.radius.Attribute { kind: net.radius.ATTR_USER_PASSWORD, value: move hidden },
+            ],
+        }
+        let unsigned_wire: Vec<u8> = net.radius.encode_request(unsigned_pkt, "radius-udp-secret", false)?
+        let s_drop: RadiusStep = process_radius_packet(
+            unsigned_wire.view_of(), peer_v4, .Auth, cfg, 1000i64, mut cache, mut eap_store,
+        )
+        assert s_drop.reply_wire is .None
+        assert s_drop.invalid_authenticators == 1u64
+
+        // 2. Signed PAP Access-Request from IPv4-mapped IPv6 `::ffff:127.0.0.1` unwraps to 127.0.0.1
+        //    and returns signed Access-Accept with Message-Authenticator and RBAC attributes.
+        let hidden2: Vec<u8> = net.radius.pap_hide_password("argon-secret", "radius-udp-secret", req_auth)?
+        let signed_pkt: net.radius.Packet = net.radius.Packet {
+            code: .AccessRequest,
+            id: 8u8,
+            authenticator: req_auth,
+            attrs: [
+                net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                net.radius.Attribute { kind: net.radius.ATTR_USER_PASSWORD, value: move hidden2 },
+                net.radius.Attribute.bytes(net.radius.ATTR_PROXY_STATE, b"proxy-hop-1"),
+            ],
+        }
+        let signed_wire: Vec<u8> = net.radius.encode_request(signed_pkt, "radius-udp-secret", true)?
+        let s_ok: RadiusStep = process_radius_packet(
+            signed_wire.view_of(), peer_mapped, .Auth, cfg, 1000i64, mut cache, mut eap_store,
+        )
+        assert s_ok.access_requests == 1u64 && s_ok.access_accepts == 1u64
+        let .Some(resp_wire) = s_ok.reply_wire else { assert false; return }
+        let resp: net.radius.Packet = net.radius.decode_response(
+            resp_wire.view_of(), req_auth, "radius-udp-secret", true,
+        )?
+        assert resp.code is .AccessAccept
+        assert resp.has_message_authenticator()
+        assert resp.proxy_states().len() == 1u64
+        assert std.bytes.eq(resp.proxy_states()[0].view_of(), b"proxy-hop-1")
+
+        // 3. Wrong shared secret -> BadMessageAuthenticator -> dropped + invalid_authenticators == 1.
+        let hidden3: Vec<u8> = net.radius.pap_hide_password("argon-secret", "wrong-secret", req_auth)?
+        let bad_sec_pkt: net.radius.Packet = net.radius.Packet {
+            code: .AccessRequest,
+            id: 9u8,
+            authenticator: req_auth,
+            attrs: [
+                net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                net.radius.Attribute { kind: net.radius.ATTR_USER_PASSWORD, value: move hidden3 },
+            ],
+        }
+        let bad_sec_wire: Vec<u8> = net.radius.encode_request(bad_sec_pkt, "wrong-secret", true)?
+        let s_bad_sec: RadiusStep = process_radius_packet(
+            bad_sec_wire.view_of(), peer_v4, .Auth, cfg, 1000i64, mut cache, mut eap_store,
+        )
+        assert s_bad_sec.reply_wire is .None && s_bad_sec.invalid_authenticators == 1u64
+
+        // 4. EapStateStore enforces one-time consumption, TTL expiry, and bounded capacity.
+        let tok1: [u8; 16] = [0x01u8; 16]
+        let tok2: [u8; 16] = [0x02u8; 16]
+        let tok3: [u8; 16] = [0x03u8; 16]
+        eap_store.issue("u1", [0xa1u8; 16], 2u8, peer_v4, tok1, 100i64)
+        eap_store.issue("u2", [0xa2u8; 16], 3u8, peer_v4, tok2, 100i64)
+        // Inserting tok3 into capacity-2 store evicts tok1 (FIFO).
+        eap_store.issue("u3", [0xa3u8; 16], 4u8, peer_v4, tok3, 100i64)
+        assert eap_store.len() == 2u64
+        assert eap_store.consume(tok1, peer_v4, 2u8, 110i64) is .None
+        assert eap_store.consume(tok2, peer_v4, 3u8, 110i64) is .Some(_)
+        // Replay of tok2 must return None.
+        assert eap_store.consume(tok2, peer_v4, 3u8, 110i64) is .None
+        // Expired tok3 (ttl = 30s) returns None at t = 131.
+        assert eap_store.consume(tok3, peer_v4, 4u8, 131i64) is .None
+    }
+}
+
+priv fn assert_netops_radius_rbac_attrs(resp: net.radius.Packet) fails { Error } {
+    let .Some(cls_attr) = resp.find_attr(net.radius.ATTR_CLASS) else {
+        fail .Config { detail: "missing Class attribute" }
+    }
+    let cls_str: str = cls_attr.as_str() catch { _ => fail .Config { detail: "invalid Class UTF-8" } }
+    assert cls_str == "netops"
+
+    let .Some(fid_attr) = resp.find_attr(net.radius.ATTR_FILTER_ID) else {
+        fail .Config { detail: "missing Filter-Id attribute" }
+    }
+    let fid_str: str = fid_attr.as_str() catch { _ => fail .Config { detail: "invalid Filter-Id UTF-8" } }
+    assert fid_str == "ACL-NETOPS"
+
+    let .Some(st_attr) = resp.find_attr(net.radius.ATTR_SERVICE_TYPE) else {
+        fail .Config { detail: "missing Service-Type attribute" }
+    }
+    let st_val: u32 = st_attr.as_u32() catch { e => fail .Radius(e) }
+    assert st_val == 6u32
+
+    let .Some(sto_attr) = resp.find_attr(net.radius.ATTR_SESSION_TIMEOUT) else {
+        fail .Config { detail: "missing Session-Timeout attribute" }
+    }
+    let sto_val: u32 = sto_attr.as_u32() catch { e => fail .Radius(e) }
+    assert sto_val == 28800u32
+
+    let cisco_vsas: Vec<net.radius.Vsa> = resp.find_vsas(net.radius.VENDOR_CISCO, 1u8)
+    assert cisco_vsas.len() == 3u64
+    let v0: str = std.text.from_utf8_slice(cisco_vsas[0].value.view_of()) catch {
+        _ => fail .Config { detail: "bad cisco vsa 0" }
+    }
+    let v1: str = std.text.from_utf8_slice(cisco_vsas[1].value.view_of()) catch {
+        _ => fail .Config { detail: "bad cisco vsa 1" }
+    }
+    let v2: str = std.text.from_utf8_slice(cisco_vsas[2].value.view_of()) catch {
+        _ => fail .Config { detail: "bad cisco vsa 2" }
+    }
+    assert v0 == "shell:priv-lvl=15"
+    assert v1 == "shell:roles=\"network-admin\""
+    assert v2 == "shell:priv-lvl=1"
+}
+
+test "live RADIUS UDP Auth & Acct servers: PAP (local + LDAP), CHAP, MS-CHAPv2/MPPE, EAP-MD5, Status-Server, and Accounting audit trail" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        net.sockopt.Sys,
+        net.radius.Radius.Live,
+        tls.Disabled,
+        PeerLookup.Loopback,
+        Directory.Live,
+        AuditSink.Live,
+    } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-acs-radius-")?
+        defer { let _ = try dir.close() }
+        let jsonl_path: str = std.path.join(dir.path(), "accounting.jsonl")
+
+        let syslog_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move syslog_fd)
+        let syslog_port: u16 = std.sys.Net.local_port(syslog_fd)?
+
+        let (ldap_fd, ldap_port): (std.os.Fd, u16) = bind_ephemeral()?
+        defer std.sys.Net.close_quiet(move ldap_fd)
+
+        let auth_fd: std.os.Fd = bind_udp_listener(std.sys.SocketAddr.localhost(0u16), .None, "test-auth")?
+        defer std.sys.Net.close_quiet(move auth_fd)
+        let auth_port: u16 = std.sys.Net.local_port(auth_fd)?
+
+        let acct_fd: std.os.Fd = bind_udp_listener(std.sys.SocketAddr.localhost(0u16), .None, "test-acct")?
+        defer std.sys.Net.close_quiet(move acct_fd)
+        let acct_port: u16 = std.sys.Net.local_port(acct_fd)?
+
+        let cfg: Config = radius_test_config()
+        cfg.accounting = AccountingConfig {
+            jsonl_path: .Some(jsonl_path.clone()),
+            syslog_addr: .Some(std.sys.SocketAddr.localhost(syslog_port)),
+            syslog_transport: .Udp,
+            syslog_facility: .Local6,
+            hostname: "acs01.test",
+        }
+        cfg.ldap = .Some(LdapConfig {
+            urls: ["ldap://127.0.0.1:${ldap_port}"],
+            tls_mode: .Plain,
+            timeout_ms: 4000u32,
+            bind_dn: "cn=svc,dc=corp,dc=local",
+            bind_password: "svc-pw",
+            base_dn: "dc=corp,dc=local",
+            user_filter: "(uid={user})",
+            group_map: [GroupMapping { ldap_group: "NetOps-Admins", policy_group: "netops" }],
+            cache_ttl_secs: 60u64,
+        })
+        // Add an LDAP-backed user so we test RADIUS PAP -> live LDAPv3 bind + group mapping too!
+        cfg.users.push(LocalUser {
+            username: "ldap_alice",
+            password: .Ldap,
+            groups: [],
+        })
+
+        let rt: Runtime = Runtime.new(cfg)
+        defer rt.close()
+
+        scope {
+            let ldap_srv = fork {
+                match try std.sys.Net.accept(ldap_fd) {
+                    .Ok(c) => serve_ldap_oracle_conn(move c),
+                    .Err(_) => (),
+                }
+            }
+            let auth_srv = fork {
+                let _ = match try run_radius_udp_loop(auth_fd, .Auth, rt) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            let acct_srv = fork {
+                let _ = match try run_radius_udp_loop(acct_fd, .Acct, rt) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res: Result<(), Error> = try {
+                let auth_opts: net.radius.ClientOptions = net.radius.ClientOptions {
+                    server: std.sys.SocketAddr.localhost(auth_port),
+                    secret: "radius-udp-secret",
+                    timeout_ms: 3000u32,
+                    attempts: 2u8,
+                    require_message_authenticator: true,
+                }
+                let acct_opts: net.radius.ClientOptions = net.radius.ClientOptions {
+                    server: std.sys.SocketAddr.localhost(acct_port),
+                    secret: "radius-udp-secret",
+                    timeout_ms: 3000u32,
+                    attempts: 2u8,
+                    require_message_authenticator: true,
+                }
+
+                // 1. PAP (local Argon2id) -> Access-Accept + RBAC attributes.
+                let r_pap: net.radius.Packet = net.radius.access_request_pap(
+                    auth_opts, 1u8, "alice", "argon-secret", [],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_pap.code is .AccessAccept
+                assert r_pap.has_message_authenticator()
+                assert_netops_radius_rbac_attrs(r_pap)?
+
+                // 2. PAP wrong password -> Access-Reject.
+                let r_pap_bad: net.radius.Packet = net.radius.access_request_pap(
+                    auth_opts, 2u8, "alice", "wrong-pw", [],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_pap_bad.code is .AccessReject
+                assert r_pap_bad.has_message_authenticator()
+
+                // 3. PAP backed by live loopback LDAPv3 (`uid=alice` on oracle) -> Access-Accept!
+                let cfg_ldap_only: Config = rt.snapshot_config()
+                // Remove local `alice` via live hot-reload so `alice` authenticates directly against LDAPv3!
+                let kept_users: Vec<LocalUser> = []
+                for u_i in 0..cfg_ldap_only.users.len() {
+                    if cfg_ldap_only.users[u_i].username == "chapuser" {
+                        kept_users.push(cfg_ldap_only.users[u_i].clone())
+                    }
+                }
+                cfg_ldap_only.users = kept_users
+                let _ = rt.reload_config(cfg_ldap_only)
+
+                let r_ldap_pap: net.radius.Packet = net.radius.access_request_pap(
+                    auth_opts, 3u8, "alice", "ldap-alice-pw", [],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_ldap_pap.code is .AccessAccept
+                assert_netops_radius_rbac_attrs(r_ldap_pap)?
+
+                // 4. CHAP -> Access-Accept + RBAC attributes; wrong CHAP password -> Access-Reject.
+                let r_chap: net.radius.Packet = net.radius.access_request_chap(
+                    auth_opts, 4u8, "chapuser", "chap-s3cr3t", [],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_chap.code is .AccessAccept
+                assert_netops_radius_rbac_attrs(r_chap)?
+
+                let r_chap_bad: net.radius.Packet = net.radius.access_request_chap(
+                    auth_opts, 5u8, "chapuser", "bad-chap", [],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_chap_bad.code is .AccessReject
+
+                // 5. MS-CHAPv2 + MPPE send/recv key decryption & mutual auth verification!
+                let auth_chal: [u8; 16] = [0x11u8; 16]
+                let peer_chal: [u8; 16] = [0x22u8; 16]
+                let req_auth_ms: [u8; 16] = [0x44u8; 16]
+                let nt_hash: [u8; 16] = net.radius.nt_password_hash("chap-s3cr3t")
+                let nt_resp: [u8; 24] = net.radius.mschap2_nt_response(auth_chal, peer_chal, "chapuser", nt_hash)
+                let ms_payload: [u8; 50] = (net.radius.Mschap2Response {
+                    ident: 6u8, flags: 0u8, peer_challenge: peer_chal, nt_response: nt_resp,
+                }).to_bytes()
+                let ms_pkt: net.radius.Packet = net.radius.Packet {
+                    code: .AccessRequest,
+                    id: 6u8,
+                    authenticator: req_auth_ms,
+                    attrs: [
+                        net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"),
+                        net.radius.Attribute.vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_CHAP_CHALLENGE, auth_chal) catch { e => fail Error.Radius(e) },
+                        net.radius.Attribute.vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_CHAP2_RESPONSE, ms_payload) catch { e => fail Error.Radius(e) },
+                    ],
+                }
+                let ucli: net.radius.UdpClient = net.radius.UdpClient.open(auth_opts) catch { e => fail Error.Radius(e) }
+                defer ucli.close()
+                let r_ms2: net.radius.Packet = ucli.exchange(ms_pkt) catch { e => fail Error.Radius(e) }
+                assert r_ms2.code is .AccessAccept
+                assert net.radius.mschap2_verify_accept(r_ms2, 6u8, "chapuser", "chap-s3cr3t", auth_chal, peer_chal)
+                assert_netops_radius_rbac_attrs(r_ms2)?
+
+                // Verify MPPE policy, types, and decrypted 16-byte ServerSend & ServerRecv keys!
+                let .Some(pol_vsa) = r_ms2.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_ENCRYPTION_POLICY) else {
+                    fail Error.Config { detail: "missing MS-MPPE-Encryption-Policy" }
+                }
+                assert std.bytes.load_u32_be(pol_vsa.value.view_of(), 0u64) == 1u32
+                let .Some(typ_vsa) = r_ms2.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_ENCRYPTION_TYPES) else {
+                    fail Error.Config { detail: "missing MS-MPPE-Encryption-Types" }
+                }
+                assert std.bytes.load_u32_be(typ_vsa.value.view_of(), 0u64) == 6u32
+
+                let .Some(send_vsa) = r_ms2.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_SEND_KEY) else {
+                    fail Error.Config { detail: "missing MS-MPPE-Send-Key" }
+                }
+                let .Some(recv_vsa) = r_ms2.find_vsa(net.radius.VENDOR_MICROSOFT, net.radius.MS_ATTR_MPPE_RECV_KEY) else {
+                    fail Error.Config { detail: "missing MS-MPPE-Recv-Key" }
+                }
+                let dec_send: Vec<u8> = net.radius.mppe_key_decrypt(
+                    send_vsa.value.view_of(), "radius-udp-secret", req_auth_ms,
+                ) catch { e => fail Error.Radius(e) }
+                let dec_recv: Vec<u8> = net.radius.mppe_key_decrypt(
+                    recv_vsa.value.view_of(), "radius-udp-secret", req_auth_ms,
+                ) catch { e => fail Error.Radius(e) }
+                let master: [u8; 16] = net.radius.mppe_get_master_key(
+                    net.radius.nt_password_hash_hash(nt_hash), nt_resp,
+                )
+                let want_send: Vec<u8> = net.radius.mppe_get_asymmetric_start_key(master, 16u64, .ServerSend) catch { e => fail Error.Radius(e) }
+                let want_recv: Vec<u8> = net.radius.mppe_get_asymmetric_start_key(master, 16u64, .ServerRecv) catch { e => fail Error.Radius(e) }
+                assert dec_send == want_send
+                assert dec_recv == want_recv
+
+                // 6. Multi-round EAP-MD5 (EAP-Identity -> Access-Challenge + State -> EAP-MD5 -> Access-Accept + EAP-Success).
+                let csess: net.radius.ChallengeSession = net.radius.ChallengeSession.new(4u32)
+                let eap_id_wire: Vec<u8> = net.radius.encode_eap(net.radius.eap_identity_response(10u8, "chapuser")) catch {
+                    e => fail Error.Radius(e)
+                }
+                let chal_pkt: net.radius.Packet = net.radius.Packet { code: .AccessRequest, id: 0u8 }
+                chal_pkt.add(net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"))
+                chal_pkt.add_eap_message(eap_id_wire.view_of())
+                let r_chal: net.radius.Packet = ucli.challenge_step(mut csess, chal_pkt.attrs) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert r_chal.code is .AccessChallenge
+                assert csess.state is .Some(_)
+                let .Some(chal_eap_raw) = r_chal.eap_message() else {
+                    fail Error.Config { detail: "missing EAP-Message in Access-Challenge" }
+                }
+                let chal_eap: net.radius.EapPacket = net.radius.decode_eap(chal_eap_raw.view_of()) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert chal_eap.code is .Request && chal_eap.method == .Some(.Md5Challenge)
+                let chal_len: u64 = chal_eap.data[0].to_u64()
+                let chal_bytes: [u8] = chal_eap.data.view_of()[1u64..(1u64 + chal_len)]
+                let md5_resp_wire: Vec<u8> = net.radius.encode_eap(
+                    net.radius.eap_md5_response(chal_eap.id, "chap-s3cr3t", chal_bytes, b""),
+                ) catch { e => fail Error.Radius(e) }
+                let step2_pkt: net.radius.Packet = net.radius.Packet { code: .AccessRequest, id: 0u8 }
+                step2_pkt.add(net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"))
+                step2_pkt.add_eap_message(md5_resp_wire.view_of())
+                let r_eap_fin: net.radius.Packet = ucli.challenge_step(mut csess, step2_pkt.attrs) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert r_eap_fin.code is .AccessAccept
+                assert_netops_radius_rbac_attrs(r_eap_fin)?
+                let .Some(fin_eap_raw) = r_eap_fin.eap_message() else {
+                    fail Error.Config { detail: "missing EAP-Success in Access-Accept" }
+                }
+                let fin_eap: net.radius.EapPacket = net.radius.decode_eap(fin_eap_raw.view_of()) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert fin_eap.code is .Success && fin_eap.id == chal_eap.id
+
+                // 7. Status-Server (RFC 5997) on Auth port -> Access-Accept; on Acct port -> Accounting-Response!
+                let r_st_auth: net.radius.Packet = net.radius.status_server(auth_opts, 20u8, []) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert r_st_auth.code is .AccessAccept
+                let r_st_acct: net.radius.Packet = net.radius.status_server(acct_opts, 21u8, []) catch {
+                    e => fail Error.Radius(e)
+                }
+                assert r_st_acct.code is .AccountingResponse
+
+                // 8. Accounting-Request on Acct port -> Accounting-Response + JSONL & RFC 5424 Syslog!
+                let r_acct: net.radius.Packet = net.radius.accounting_request(
+                    acct_opts,
+                    22u8,
+                    net.radius.ACCT_STATUS_STOP,
+                    "sess-9001",
+                    [
+                        net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"),
+                        net.radius.Attribute.ipv4(net.radius.ATTR_NAS_IP_ADDRESS, std.sys.Ipv4Addr.from_octets([10u8, 1u8, 1u8, 1u8])),
+                        net.radius.Attribute.text(net.radius.ATTR_CALLING_STATION_ID, "00-11-22-33-44-55"),
+                        net.radius.Attribute.u32(net.radius.ATTR_ACCT_INPUT_OCTETS, 12345u32),
+                        net.radius.Attribute.u32(net.radius.ATTR_ACCT_OUTPUT_OCTETS, 67890u32),
+                    ],
+                ) catch { e => fail Error.Radius(e) }
+                assert r_acct.code is .AccountingResponse
+            }
+
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move auth_srv)
+            let _ = std.tasks.Task.join(move acct_srv)
+            let _ = std.tasks.Task.join(move ldap_srv)
+            client_res?
+
+            // Verify JSONL file on disk recorded the RADIUS accounting stop with octets & session ID.
+            let jsonl_text: str = std.sys.Fs.read_text(jsonl_path)?
+            assert std.text.contains(jsonl_text, "\"kind\":\"acct\"")
+            assert std.text.contains(jsonl_text, "sess-9001")
+            assert std.text.contains(jsonl_text, "acct_input_octets=12345")
+            assert std.text.contains(jsonl_text, "acct_output_octets=67890")
+
+            // Verify RFC 5424 Syslog collector received [radius@32473 ...] structured data!
+            assert wait_fd_ns(syslog_fd.borrow(), false, 2_000_000_000u64)?
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+            let _ = std.sys.Net.recv_from(syslog_fd, mut rx, 2048u64)?
+            let smsg: net.syslog.Message = net.syslog.decode_rfc5424(
+                std.text.from_utf8_slice(rx.view_of())?,
+            )?
+            assert smsg.find_sd_param("radius@32473", "client") == .Some("lab-bng")
+
+            // Verify atomic Prometheus telemetry counters on Runtime!
+            let snap: MetricsSnapshot = rt.metrics_snapshot()
+            assert snap.radius_access_requests_total == 8u64
+            assert snap.radius_access_accepts_total == 5u64
+            assert snap.radius_access_rejects_total == 2u64
+            assert snap.radius_access_challenges_total == 1u64
+            assert snap.radius_accounting_requests_total == 1u64
+            assert snap.radius_status_server_requests_total == 2u64
+            let prom_text: str = render_prometheus_metrics(snap, 1_700_000_100i64)
+            assert std.text.contains(prom_text, "blood_acs_radius_access_accepts_total 5")
+            assert std.text.contains(prom_text, "blood_acs_radius_access_challenges_total 1")
+            assert std.text.contains(prom_text, "blood_acs_radius_accounting_requests_total 1")
+        }
+    }
+}
+
+test "live RFC 6614 RadSec over TLS 1.3: ALPN radius/tls, default radsec secret, PAP, EAP-MD5, Accounting, and Status-Server" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        net.sockopt.Sys,
+        tls.Unaudited,
+        PeerLookup.Loopback,
+        Directory.Disabled,
+        AuditSink.Null,
+    } {
+        let (cert_pem, key_pem, roots): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_test_tls_material()?
+        let rs_fd: std.os.Fd = bind_tcp_listener(std.sys.SocketAddr.localhost(0u16), .None, "test-radsec")?
+        defer std.sys.Net.close_quiet(move rs_fd)
+        let rs_port: u16 = std.sys.Net.local_port(rs_fd)?
+
+        // Configure client WITHOUT `radius_secret` so RadSec uses RFC 6614 default `"radsec"`!
+        let cfg: Config = radius_test_config()
+        cfg.clients[0].radius_secret = .None
+        cfg.radius.radsec_bind = "127.0.0.1:${rs_port}"
+
+        let rt: Runtime = Runtime.new(cfg)
+        defer rt.close()
+
+        scope {
+            let srv = fork {
+                let _ = match try run_radsec_listener_loop(rs_fd, rt, cert_pem, key_pem) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+
+            let client_res: Result<(), Error> = try {
+                let rc: net.radius.RadSecClient = net.radius.RadSecClient.connect_with_roots(
+                    net.radius.RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(rs_port),
+                        server_name: "127.0.0.1",
+                        secret: net.radius.RADSEC_DEFAULT_SECRET,
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                ) catch { e => fail Error.Radius(e) }
+                defer rc.close()
+
+                // Verify RFC 6614 / RFC 7301 ALPN `radius/tls` negotiated over TLS 1.3!
+                assert rc.alpn() == .Some("radius/tls")
+
+                // 1. PAP Access-Request over RadSec TLS 1.3 stream.
+                let req_auth: [u8; 16] = net.radius.random_authenticator() catch { e => fail Error.Radius(e) }
+                let hidden: Vec<u8> = net.radius.pap_hide_password(
+                    "argon-secret", net.radius.RADSEC_DEFAULT_SECRET, req_auth,
+                ) catch { e => fail Error.Radius(e) }
+                let pap_id: u8 = rc.next_id()
+                let r_pap: net.radius.Packet = rc.exchange(net.radius.Packet {
+                    code: .AccessRequest,
+                    id: pap_id,
+                    authenticator: req_auth,
+                    attrs: [
+                        net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                        net.radius.Attribute { kind: net.radius.ATTR_USER_PASSWORD, value: move hidden },
+                    ],
+                }) catch { e => fail Error.Radius(e) }
+                assert r_pap.code is .AccessAccept
+                assert_netops_radius_rbac_attrs(r_pap)?
+
+                // 2. Multi-round EAP-MD5 over the same persistent RadSec TLS 1.3 stream!
+                let id1: u8 = rc.next_id()
+                let eap1_wire: Vec<u8> = net.radius.encode_eap(net.radius.eap_identity_response(30u8, "chapuser")) catch {
+                    e => fail Error.Radius(e)
+                }
+                let p1: net.radius.Packet = net.radius.Packet { code: .AccessRequest, id: id1 }
+                p1.add(net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"))
+                p1.add_eap_message(eap1_wire.view_of())
+                let r_chal: net.radius.Packet = rc.exchange(p1) catch { e => fail Error.Radius(e) }
+                assert r_chal.code is .AccessChallenge
+                let .Some(state_attr) = r_chal.find_attr(net.radius.ATTR_STATE) else {
+                    fail Error.Config { detail: "missing State in RadSec Access-Challenge" }
+                }
+                let .Some(chal_eap_raw) = r_chal.eap_message() else {
+                    fail Error.Config { detail: "missing EAP-Message in RadSec Access-Challenge" }
+                }
+                let chal_eap: net.radius.EapPacket = net.radius.decode_eap(chal_eap_raw.view_of()) catch {
+                    e => fail Error.Radius(e)
+                }
+                let clen: u64 = chal_eap.data[0].to_u64()
+                let eap2_wire: Vec<u8> = net.radius.encode_eap(
+                    net.radius.eap_md5_response(chal_eap.id, "chap-s3cr3t", chal_eap.data.view_of()[1u64..(1u64 + clen)], b""),
+                ) catch { e => fail Error.Radius(e) }
+                let id2: u8 = rc.next_id()
+                let p2: net.radius.Packet = net.radius.Packet { code: .AccessRequest, id: id2 }
+                p2.add(net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "chapuser"))
+                p2.add(net.radius.Attribute.bytes(net.radius.ATTR_STATE, state_attr.value.view_of()))
+                p2.add_eap_message(eap2_wire.view_of())
+                let r_eap_ok: net.radius.Packet = rc.exchange(p2) catch { e => fail Error.Radius(e) }
+                assert r_eap_ok.code is .AccessAccept
+                assert_netops_radius_rbac_attrs(r_eap_ok)?
+
+                // 3. Accounting-Request over the same RadSec TLS 1.3 connection!
+                let acct_id: u8 = rc.next_id()
+                let r_acct: net.radius.Packet = rc.exchange(net.radius.Packet {
+                    code: .AccountingRequest,
+                    id: acct_id,
+                    attrs: [
+                        net.radius.Attribute.u32(net.radius.ATTR_ACCT_STATUS_TYPE, net.radius.ACCT_STATUS_START),
+                        net.radius.Attribute.text(net.radius.ATTR_ACCT_SESSION_ID, "radsec-sess-1"),
+                        net.radius.Attribute.text(net.radius.ATTR_USER_NAME, "alice"),
+                    ],
+                }) catch { e => fail Error.Radius(e) }
+                assert r_acct.code is .AccountingResponse
+
+                // 4. Status-Server keepalive over the same RadSec TLS 1.3 connection!
+                let r_status: net.radius.Packet = rc.status_server([]) catch { e => fail Error.Radius(e) }
+                assert r_status.code is .AccessAccept
+            }
+
+            rt.request_stop()
+            let _ = std.tasks.Task.join(move srv)
+            client_res?
+
+            let snap: MetricsSnapshot = rt.metrics_snapshot()
+            assert snap.radius_radsec_connections_total == 1u64
+            assert snap.radius_access_requests_total == 3u64
+            assert snap.radius_access_accepts_total == 2u64
+            assert snap.radius_access_challenges_total == 1u64
+            assert snap.radius_accounting_requests_total == 1u64
+            assert snap.radius_status_server_requests_total == 1u64
+        }
+    }
+}

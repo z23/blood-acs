@@ -1,7 +1,7 @@
 /// Canonical TOML serializer for [[Config]] (`namespace acs`).
 ///
-/// Used by the optional Web UI when saving structured inventory/user/group/LDAP edits back to
-/// TOML, generating config diffs, and recording revision snapshots. Pure Blood, zero capabilities.
+/// Used by the optional Web UI when saving structured inventory/user/group/LDAP/RADIUS edits back
+/// to TOML, generating config diffs, and recording revision snapshots. Pure Blood, zero capabilities.
 namespace acs
 
 priv fn toml_quote(s: str) -> str {
@@ -166,6 +166,29 @@ pub fn render_config_toml(config: Config) -> str {
         if l.allow_unencrypted {
             out.push("allow_unencrypted = true\n")
         }
+        if l.bind_interface is .Some(iface) {
+            out.push("bind_interface = ${toml_quote(iface)}\n")
+        }
+    }
+
+    if config.radius != (RadiusConfig {}) {
+        out.push("\n[radius]\n")
+        out.push("enabled = ${bool_toml(config.radius.enabled)}\n")
+        out.push("auth_bind = ${toml_quote(config.radius.auth_bind)}\n")
+        out.push("acct_bind = ${toml_quote(config.radius.acct_bind)}\n")
+        if !config.radius.radsec_bind.is_empty() {
+            out.push("radsec_bind = ${toml_quote(config.radius.radsec_bind)}\n")
+        }
+        if !config.radius.radsec_cert_file.is_empty() {
+            out.push("radsec_cert_file = ${toml_quote(config.radius.radsec_cert_file)}\n")
+        }
+        if !config.radius.radsec_key_file.is_empty() {
+            out.push("radsec_key_file = ${toml_quote(config.radius.radsec_key_file)}\n")
+        }
+        out.push("require_message_authenticator = ${bool_toml(config.radius.require_message_authenticator)}\n")
+        if config.radius.bind_interface is .Some(iface) {
+            out.push("bind_interface = ${toml_quote(iface)}\n")
+        }
     }
 
     for i in 0..config.clients.len() {
@@ -175,6 +198,9 @@ pub fn render_config_toml(config: Config) -> str {
         out.push("cidrs = ${toml_cidr_array(c.cidrs.view_of())}\n")
         if !c.secret.is_empty() {
             out.push("secret = ${toml_quote(c.secret)}\n")
+        }
+        if c.radius_secret is .Some(rs) {
+            out.push("radius_secret = ${toml_quote(rs)}\n")
         }
         if c.single_connect is .Some(sc) {
             out.push("single_connect = ${bool_toml(sc)}\n")
@@ -250,6 +276,18 @@ pub fn render_config_toml(config: Config) -> str {
             let ss: str = format_hhmm_u16(tw.start_minute)
             let es: str = format_hhmm_u16(tw.end_minute)
             out.push("time_window = { days = ${toml_quote(ds)}, start = ${toml_quote(ss)}, end = ${toml_quote(es)} }\n")
+        }
+        if g.radius_filter_id is .Some(fid) {
+            out.push("radius_filter_id = ${toml_quote(fid)}\n")
+        }
+        if g.radius_service_type is .Some(rst) {
+            out.push("radius_service_type = ${rst}\n")
+        }
+        if g.radius_session_timeout is .Some(rsto) {
+            out.push("radius_session_timeout = ${rsto}\n")
+        }
+        if !g.radius_avpairs.is_empty() {
+            out.push("radius_avpairs = ${toml_str_array(g.radius_avpairs.view_of())}\n")
         }
         for j in 0..g.services.len() {
             let sr: ServiceRule = g.services[j]
@@ -349,6 +387,12 @@ pub fn render_config_toml(config: Config) -> str {
         out.push("session_ttl_secs = ${wc.session_ttl_secs}\n")
         if !wc.ldap_admin_groups.is_empty() {
             out.push("ldap_admin_groups = ${toml_str_array(wc.ldap_admin_groups.view_of())}\n")
+        }
+        if wc.bind_interface is .Some(iface) {
+            out.push("bind_interface = ${toml_quote(iface)}\n")
+        }
+        if wc.metrics_token is .Some(mt) {
+            out.push("metrics_token = ${toml_quote(mt)}\n")
         }
         for i in 0..wc.admins.len() {
             let a: WebAdmin = wc.admins[i]

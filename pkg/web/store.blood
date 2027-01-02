@@ -213,6 +213,25 @@ pub fn Store.close(move store: Store) needs { std.sys.Fs } {
     bsqlite.Database.close(move inner)
 }
 
+/// Increments hit/last-seen counters for `client_name` without inserting an audit row
+/// (used for `Status-Server` health probes).
+pub fn Store.touch_nas_client(store: Store, client_name: str, ts_unix: i64) needs { std.sys.Fs } {
+    if client_name.is_empty() { return }
+    std.sync.Mutex.with<bsqlite.Database, ()>(store.db, |mut db: bsqlite.Database| -> () {
+        let mparams: Vec<bsqlite.OwnedVal> = [
+            val_text(client_name),
+            val_int(ts_unix),
+        ]
+        let _ = match try db.exec_params(
+            "INSERT INTO nas_metadata (client_name, vendor, site, notes, last_seen_unix, hit_count) VALUES (?, '', '', '', ?, 1) ON CONFLICT(client_name) DO UPDATE SET last_seen_unix = excluded.last_seen_unix, hit_count = nas_metadata.hit_count + 1",
+            mparams.view_of(),
+        ) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    })
+}
+
 /// Inserts an audit/accounting event and updates NAS client hit/last-seen counters.
 pub fn Store.record_audit(store: Store, event: acs.AuditEvent) -> i64 needs { std.sys.Fs } fails { acs.Error } {
     let args_json: str = encode_args_json(event.args.view_of())

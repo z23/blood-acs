@@ -41,6 +41,10 @@ pub layer WebAuditSink(store: Store): acs.AuditSink needs {
         }
         let _ = http.SseHub.publish("audit", frame)
     }
+
+    fn touch_client(client_name: str, timestamp_unix: i64) {
+        store.touch_nas_client(client_name, timestamp_unix)
+    }
 }
 
 /// Encodes a live audit event plus its SQLite `id` for Server-Sent Events delivery.
@@ -83,54 +87,43 @@ priv fn ipv4_to_u32(v4: std.sys.Ipv4Addr) -> u32 {
     (o[0].to_u32() << 24u32) | (o[1].to_u32() << 16u32) | (o[2].to_u32() << 8u32) | o[3].to_u32()
 }
 
-/// Binds the Web UI TCP listener on `web_config.bind` (supporting both IPv4 and IPv6, plus
-/// ephemeral port `0` for tests).
+/// Binds the Web UI TCP listener on `web_config.bind` (supporting IPv4, IPv6, `SO_REUSEADDR`,
+/// optional VRF `bind_interface` via `net.sockopt`, and ephemeral port `0` for tests).
 pub fn bind_web_server(
     web_config: acs.WebConfig,
-) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { acs.Error } {
+) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.os.Libc, net.sockopt.Sys } fails { acs.Error } {
     let port: u16 = web_config.bind.port()
-    match web_config.bind.ip() {
-        .V4(v4) => {
-            let server_config: http.ServerConfig = http.ServerConfig {
-                addr: ipv4_to_u32(v4),
-                port,
-                tick_ms: .Some(200u64),
-                drain_ms: 3000u64,
-            }
-            http.BoundServer.bind(move server_config) catch { e => fail .Io(e) }
-        },
-        .V6(_) => {
-            let fd: std.os.Fd = std.sys.Net.listen(web_config.bind, std.sys.ListenOptions { reuse_addr: true }) catch {
-                e => fail .Io(e)
-            }
-            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+    let fd: std.os.Fd = acs.bind_tcp_listener(web_config.bind, web_config.bind_interface, "web")?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let actual_port: u16 = if port == 0u16 {
+        match try std.sys.Net.local_port(fd) {
+            .Ok(p) => p,
+            .Err(e) => {
                 std.sys.Net.close_quiet(move fd)
                 fail .Io(e)
-            }
-            let actual_port: u16 = if port == 0u16 {
-                match try std.sys.Net.local_port(fd) {
-                    .Ok(p) => p,
-                    .Err(e) => {
-                        std.sys.Net.close_quiet(move fd)
-                        fail .Io(e)
-                    },
-                }
-            } else {
-                port
-            }
-            let server_config: http.ServerConfig = http.ServerConfig {
-                addr: 0u32,
-                port: actual_port,
-                tick_ms: .Some(200u64),
-                drain_ms: 3000u64,
-            }
-            http.BoundServer.from_listener(
-                move fd,
-                http.BoundAddr.Tcp { addr: 0u32, port: actual_port },
-                move server_config,
-            )
-        },
+            },
+        }
+    } else {
+        port
     }
+    let addr_u32: u32 = match web_config.bind.ip() {
+        .V4(v4) => ipv4_to_u32(v4),
+        .V6(_) => 0u32,
+    }
+    let server_config: http.ServerConfig = http.ServerConfig {
+        addr: addr_u32,
+        port: actual_port,
+        tick_ms: .Some(200u64),
+        drain_ms: 3000u64,
+    }
+    http.BoundServer.from_listener(
+        move fd,
+        http.BoundAddr.Tcp { addr: addr_u32, port: actual_port },
+        move server_config,
+    )
 }
 
 /// Seeds revision #1 in SQLite `config_revisions` if the database has no revisions yet.

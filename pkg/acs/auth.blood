@@ -25,6 +25,8 @@ pub struct GroupCacheEntry {
 pub struct GroupCache {
     priv entries: Vec<GroupCacheEntry>,
     priv max_entries: u64,
+    priv hits_delta: u64 = 0u64,
+    priv misses_delta: u64 = 0u64,
 }
 
 pub fn GroupCache.new() -> GroupCache {
@@ -33,6 +35,18 @@ pub fn GroupCache.new() -> GroupCache {
 
 pub fn GroupCache.with_capacity(max_entries: u64) -> GroupCache {
     GroupCache { entries: [], max_entries }
+}
+
+pub fn GroupCache.len(cache: GroupCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn GroupCache.take_stats_delta(mut cache: GroupCache) -> (u64, u64) {
+    let h: u64 = cache.hits_delta
+    let m: u64 = cache.misses_delta
+    cache.hits_delta = 0u64
+    cache.misses_delta = 0u64
+    (h, m)
 }
 
 pub fn GroupCache.get(cache: GroupCache, username: str, now_unix: i64) -> Option<AuthIdentity> {
@@ -762,9 +776,11 @@ pub fn resolve_identity(
         let u: LocalUser = config.users[uidx]
         if u.password is .Ldap {
             if cache.get(username, now_unix) is .Some(cached) {
+                cache.hits_delta += 1u64
                 return .Some(cached)
             }
             if config.ldap is .Some(lcfg) {
+                cache.misses_delta += 1u64
                 if (try Directory.lookup_user(lcfg, username)) is .Ok(.Some(ldap_id)) {
                     let merged: AuthIdentity = merge_local_and_ldap_identity(u, ldap_id)
                     if lcfg.cache_ttl_secs > 0u64 {
@@ -778,9 +794,11 @@ pub fn resolve_identity(
     }
 
     if cache.get(username, now_unix) is .Some(cached) {
+        cache.hits_delta += 1u64
         return .Some(cached)
     }
     if config.ldap is .Some(lcfg) {
+        cache.misses_delta += 1u64
         if (try Directory.lookup_user(lcfg, username)) is .Ok(.Some(ldap_id)) {
             if lcfg.cache_ttl_secs > 0u64 {
                 cache.put(ldap_id, now_unix + lcfg.cache_ttl_secs.to_i64())
